@@ -8,6 +8,16 @@ from .models import Role, Usuario, LogAuditoria
 
 EDAD_MINIMA = 18
 EDAD_MAXIMA = 120
+DOMINIO_RESERVADO = "@anonimo.local"
+
+
+def validar_email_no_reservado(email: str) -> str:
+    """Impide usar el dominio interno reservado para cuentas anonimizadas."""
+    if email and email.strip().lower().endswith(DOMINIO_RESERVADO):
+        raise serializers.ValidationError(
+            "El dominio de correo electrónico está reservado por el sistema."
+        )
+    return email
 
 
 def validar_fecha_nacimiento(fecha: date) -> date:
@@ -90,6 +100,7 @@ class UsuarioSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
+    estado = serializers.CharField(read_only=True)
 
     class Meta:
         model = Usuario  # Sin coma
@@ -104,6 +115,9 @@ class UsuarioSerializer(serializers.ModelSerializer):
             "rol_id",
             "is_active",
             "is_superuser",
+            "anonimizado",
+            "fecha_baja",
+            "estado",
             "password",
         ]
 
@@ -113,7 +127,14 @@ class UsuarioSerializer(serializers.ModelSerializer):
                 "required": False,
             },  # Hacemos que el password no sea obligatorio para poder editar usuarios sin cambiar su contraseña
             "is_superuser": {"read_only": True},  # Solo el ORM puede modificar este campo
+            "anonimizado": {"read_only": True},
+            "fecha_baja": {"read_only": True},
+            "dni": {"required": True, "allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"required": True, "allow_null": False},
         }
+
+    def validate_email(self, value):
+        return validar_email_no_reservado(value)
 
     def validate_fecha_nacimiento(self, value):
         return validar_fecha_nacimiento(value)
@@ -210,6 +231,10 @@ class PerfilUsuarioSerializer(serializers.ModelSerializer):
             "is_active",    # Solo un admin puede activar/desactivar cuentas
             "is_superuser",
         ]
+        extra_kwargs = {
+            "dni": {"allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"allow_null": False},
+        }
 
     def validate_fecha_nacimiento(self, value):
         return validar_fecha_nacimiento(value)
@@ -235,7 +260,7 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
     Valida política de contraseñas OWASP, formato de DNI (7-8 dígitos) y unicidad.
     """
     password = serializers.CharField(write_only=True, required=True)
-    fdn = serializers.DateField(write_only=True, required=False)
+    fdn = serializers.DateField(write_only=True, required=False, allow_null=False)
 
     class Meta:
         model = Usuario
@@ -248,8 +273,12 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
             "password",
         ]
         extra_kwargs = {
-            "fecha_nacimiento": {"required": False},
+            "dni": {"required": True, "allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"required": False, "allow_null": False},
         }
+
+    def validate_email(self, value):
+        return validar_email_no_reservado(value)
 
     def validate_password(self, value):
         validar_password_robusta(value)
