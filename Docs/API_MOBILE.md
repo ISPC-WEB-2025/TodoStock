@@ -220,7 +220,7 @@ Lista los roles disponibles para poblar selectores en la app (US08). Solo lectur
 Lista todas las sucursales activas con métricas de stock. Útil para la pantalla de selección de sucursal activa (US02).
 
 #### `GET /api/inventario/sucursales/<id>/inventario/?solo_con_stock=true&search=texto`
-Inventario de una sucursal con alertas de umbral (US03).
+Inventario de una sucursal con alertas de umbral (US03 / `ADR-0012`). Devuelve únicamente los productos que poseen registro de stock en esa sede (activos o agotados en `0` tras haber tenido stock; las sucursales nuevas inician vacías hasta recibir un ingreso o traslado, heredando `stock_min_global` como umbral inicial). El filtro `?solo_con_stock=true` excluye los ítems agotados en `0`.
 - **Respuesta 200 (cada ítem):**
   ```json
   {
@@ -251,7 +251,10 @@ Alta de producto nuevo. Solo admins (US05).
 Edición de producto existente (US09).
 
 #### `DELETE /api/inventario/productos/<id>/`
-Elimina un producto. Si tiene stock o movimientos: retorna `400` con mensaje descriptivo (no `500`).
+Elimina físicamente un producto del catálogo (`204 No Content`, liberando su `codigo` SKU) cuando no posee existencias activas (`cantidad_stock > 0`) ni movimientos históricos registrados, limpiando en forma atómica filas residuales de `StockSucursal` en `0` y enlaces `ProductoProveedor` (`ADR-0012`).
+- **Si tiene stock > 0:** retorna `400 Bad Request` indicando existencias activas.
+- **Si tiene movimientos históricos (con stock en `0`):** retorna `400 Bad Request` indicando historial registrado (baja lógica prevista en `#322`).
+- **Si no existe:** retorna `404 Not Found`. Solo accesible para Administradores (`403` para `EMPLEADO`).
 
 #### `GET /api/inventario/productos/<id>/stock/`
 Stock del producto en todas las sucursales.

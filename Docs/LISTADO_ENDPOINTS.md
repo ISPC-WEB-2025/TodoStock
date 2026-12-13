@@ -74,7 +74,7 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | `POST` | `/api/inventario/productos/` | Admin | **Crear producto.** Da de alta un nuevo producto con su nombre, código, precio de venta, categoría y stock mínimo global. |
 | `GET` | `/api/inventario/productos/<id>/` | Autenticado | **Detalle de un producto.** Información individual completa de un producto. |
 | `PUT` / `PATCH` | `/api/inventario/productos/<id>/` | Admin | **Editar producto.** Modifica precio, descripción, nombre o categoría de un producto. |
-| `DELETE` | `/api/inventario/productos/<id>/` | Admin | **Eliminar producto.** Borra el producto del catálogo. Si tiene stock activo o historial de movimientos, no permite borrarlo y devuelve un mensaje explicativo (error 400). |
+| `DELETE` | `/api/inventario/productos/<id>/` | Admin | **Eliminar producto.** Borra físicamente el producto si no tiene stock > 0 ni movimientos históricos (limpiando filas residuales en `0` y enlaces de proveedor, y liberando el SKU). Si tiene stock activo o historial en `Movimiento`, devuelve `400` con mensaje diferenciado; `404` si no existe. |
 | `GET` | `/api/inventario/productos/<id>/stock/` | Autenticado | **Ver stock del producto en todas las sedes.** Muestra cuánto stock físico hay de ese producto en cada sucursal. |
 
 ---
@@ -101,7 +101,7 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | `GET` | `/api/inventario/sucursales/<id>/` | Autenticado | **Detalle de sucursal.** Datos de una sede puntual. |
 | `PUT` / `PATCH` | `/api/inventario/sucursales/<id>/` | Admin | **Editar sucursal.** Modifica nombre, dirección o estado de la sucursal. |
 | `DELETE` | `/api/inventario/sucursales/<id>/` | Admin | **Eliminar sucursal.** Borra la sede (valida que no sea Casa Central, que no tenga stock activo ni historial de movimientos). |
-| `GET` | `/api/inventario/sucursales/<id>/inventario/` | Autenticado | **Inventario completo de la sucursal.** Lista los productos en esa sucursal, la cantidad actual y el stock mínimo (para alertas de bajo stock). Permite filtrar con `?solo_con_stock=true` y `?search=`. |
+| `GET` | `/api/inventario/sucursales/<id>/inventario/` | Autenticado | **Inventario de la sucursal.** Lista los productos con registro de stock en esa sucursal (activos o agotados en `0` tras haber tenido movimiento), su cantidad actual y stock mínimo (`ADR-0012`). Permite filtrar con `?solo_con_stock=true` y `?search=`. |
 
 ---
 

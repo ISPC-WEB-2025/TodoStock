@@ -43,17 +43,60 @@ class ProductoViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         """
-        Elimina un producto del catálogo.
-        Si tiene stock activo o movimientos históricos asociados (on_delete=PROTECT),
-        retorna 400 con mensaje descriptivo en lugar del 500 por defecto (US09 #63).
+        Elimina físicamente un producto del catálogo si no posee existencias activas
+        ni movimientos históricos registrados. Serializa el borrado mediante locks
+        pesimistas dentro de transaction.atomic() para evitar condiciones de carrera.
         """
+        producto_ref = self.get_object()
         try:
-            return super().destroy(request, *args, **kwargs)
+            with transaction.atomic():
+                producto = (
+                    Producto.objects.select_for_update()
+                    .filter(pk=producto_ref.pk)
+                    .first()
+                )
+                if producto is None:
+                    return Response(
+                        {"error": "El producto no existe o ya fue eliminado."},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+
+                # Bloquear filas de stock del producto para serializar con movimientos concurrentes
+                list(StockSucursal.objects.select_for_update().filter(id_art=producto))
+
+                # 1º Validar si tiene stock físico activo > 0 (accionable hoy)
+                if StockSucursal.objects.filter(
+                    id_art=producto, cantidad_stock__gt=0
+                ).exists():
+                    return Response(
+                        {
+                            "error": f"No se puede eliminar el producto '{producto.nombre}' porque posee existencias de stock activas en una o más sucursales."
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # 2º Validar si tiene movimientos históricos registrados
+                if Movimiento.objects.filter(id_art=producto).exists():
+                    return Response(
+                        {
+                            "error": f"No se puede eliminar el producto '{producto.nombre}' porque cuenta con movimientos de inventario históricos registrados. La baja lógica de productos con historial se incorporará próximamente (#322)."
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # Si está limpio (sin stock > 0 ni movimientos), eliminar filas residuales en 0, enlaces proveedor y producto
+                StockSucursal.objects.filter(id_art=producto).delete()
+                ProductoProveedor.objects.filter(id_art=producto).delete()
+                producto.delete()
         except models.ProtectedError:
             return Response(
-                {"error": "No se puede eliminar el producto porque tiene stock o movimientos históricos asociados. Para darlo de baja, editá el producto y marcalo como obsoleto en su descripción."},
+                {
+                    "error": "No se puede eliminar el producto porque tiene registros protegidos asociados."
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["get"], url_path="stock", filter_backends=[])
     def stock(self, request, pk=None):
@@ -275,11 +318,22 @@ class MovimientoViewSet(viewsets.ModelViewSet):
                 )
 
         with transaction.atomic():
+            producto_locked = (
+                Producto.objects.select_for_update()
+                .filter(pk=producto.pk)
+                .first()
+            )
+            if producto_locked is None:
+                return Response(
+                    {"error": "El producto especificado no existe o fue eliminado."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
             if tipo == "Entrada":
                 stock_obj, _ = StockSucursal.objects.select_for_update().get_or_create(
-                    id_art=producto,
+                    id_art=producto_locked,
                     id_suc=sucursal,
-                    defaults={"cantidad_stock": 0, "stock_min": 0},
+                    defaults={"cantidad_stock": 0, "stock_min": producto_locked.stock_min_global},
                 )
                 serializer.validated_data["stock_previo"] = stock_obj.cantidad_stock
                 stock_obj.cantidad_stock += cantidad
