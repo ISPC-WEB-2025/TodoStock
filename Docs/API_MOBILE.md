@@ -93,6 +93,7 @@ Perfil completo del usuario autenticado. Usarlo al iniciar la app con token guar
 #### `PATCH /api/usuarios/me/`
 Actualiza los datos personales propios. Campos sensibles (`rol`, `email`, `is_active`, `is_superuser`) son ignorados aunque lleguen en el body (US12, ADR-0008).
 - **Body (todos opcionales):** `{ "nombre": "Nuevo nombre", "dni": "35000001", "fecha_nacimiento": "1990-05-20" }`
+- **Validación de `fecha_nacimiento`:** no puede ser futura y la edad debe estar entre **18 y 120 años** (`EDAD_MAXIMA = 120`). En caso contrario responde `400 Bad Request` con `"fecha_nacimiento"` dentro de `detalle`.
 - **Respuesta 200:** perfil actualizado.
 
 #### `DELETE /api/usuarios/me/`
@@ -115,7 +116,8 @@ Permite al usuario autenticado cambiar su propia contraseña (US12 / ADR-0008).
 
 #### `POST /api/usuarios/registro/`
 Registro de usuario nuevo. La cuenta queda inactiva hasta que un admin la apruebe (US07).
-- **Body:** `{ "nombre": "...", "email": "...", "dni": "12345678", "fdn": "1995-03-15", "password": "..." }`
+- **Body:** `{ "nombre": "...", "email": "...", "dni": "12345678", "fdn": "1995-03-15", "password": "..." }` *(acepta `fdn` o `fecha_nacimiento`)*.
+- **Validación de fecha de nacimiento:** rechaza fechas futuras, menores de **18 años** y edades mayores a **120 años** (`400 Bad Request` con `"fecha_nacimiento"` dentro de `detalles`).
 - **Respuesta 201:** `{ "mensaje": "Cuenta creada. Aguardá la aprobación del administrador para poder ingresar." }`
 
 #### `POST /api/usuarios/contacto/`
@@ -149,6 +151,7 @@ Edita un usuario (solo admins). Usar `PATCH` para actualizaciones parciales (por
   }
   ```
 - **Casos permitidos:** las cuentas inactivas (`is_active: false`) pueden crearse o editarse manteniendo `rol: null`; las ediciones parciales (`PATCH`) sobre usuarios ya activos no requieren reenviar `rol_id`. Se preserva la jerarquía `ADR-0008` (solo `is_superuser` puede asignar `ADMINISTRADOR`).
+- **Validación de `fecha_nacimiento` (`POST` / `PATCH` / `PUT`):** no puede ser futura y la edad debe estar entre **18 y 120 años** (`400 Bad Request` con `"fecha_nacimiento"` en `detalle`).
 
 #### `DELETE /api/usuarios/<id>/`
 Baja lógica: `is_active = False` y asienta el evento `BAJA_USUARIO` en `LogAuditoria`. Solo admins. No borra el registro.

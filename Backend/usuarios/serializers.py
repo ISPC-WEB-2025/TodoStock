@@ -1,7 +1,44 @@
 import re
 import string
+from datetime import date
+from django.utils import timezone
 from rest_framework import serializers
 from .models import Role, Usuario, LogAuditoria
+
+
+EDAD_MINIMA = 18
+EDAD_MAXIMA = 120
+
+
+def validar_fecha_nacimiento(fecha: date) -> date:
+    """
+    Valida coherencia temporal y rango etario permitido para fecha_nacimiento:
+    - No puede ser futura respecto a timezone.localdate() (America/Argentina/Buenos_Aires).
+    - Edad mínima: 18 años cumplidos.
+    - Edad máxima: 120 años (EDAD_MAXIMA).
+    """
+    if fecha is None:
+        return fecha
+
+    hoy = timezone.localdate()
+    if fecha > hoy:
+        raise serializers.ValidationError(
+            "La fecha de nacimiento no puede ser futura."
+        )
+
+    edad = hoy.year - fecha.year - (
+        (hoy.month, hoy.day) < (fecha.month, fecha.day)
+    )
+    if edad < EDAD_MINIMA:
+        raise serializers.ValidationError(
+            "Debe ser mayor de 18 años para registrarse."
+        )
+    if edad > EDAD_MAXIMA:
+        raise serializers.ValidationError(
+            f"La fecha de nacimiento excede la edad máxima permitida ({EDAD_MAXIMA} años)."
+        )
+
+    return fecha
 
 
 def validar_password_robusta(password: str) -> None:
@@ -77,6 +114,9 @@ class UsuarioSerializer(serializers.ModelSerializer):
             },  # Hacemos que el password no sea obligatorio para poder editar usuarios sin cambiar su contraseña
             "is_superuser": {"read_only": True},  # Solo el ORM puede modificar este campo
         }
+
+    def validate_fecha_nacimiento(self, value):
+        return validar_fecha_nacimiento(value)
 
     def validate(self, attrs):
         is_active_final = attrs.get(
@@ -171,6 +211,9 @@ class PerfilUsuarioSerializer(serializers.ModelSerializer):
             "is_superuser",
         ]
 
+    def validate_fecha_nacimiento(self, value):
+        return validar_fecha_nacimiento(value)
+
 
 class CambiarPasswordSerializer(serializers.Serializer):
     """
@@ -222,6 +265,11 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"fecha_nacimiento": "La fecha de nacimiento es obligatoria."}
             )
+
+        try:
+            validar_fecha_nacimiento(attrs["fecha_nacimiento"])
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({"fecha_nacimiento": exc.detail})
 
         return attrs
 
