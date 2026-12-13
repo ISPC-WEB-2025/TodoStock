@@ -1,7 +1,5 @@
 from django.db import models
 from django.core.validators import MinValueValidator
-from django.db.models.signals import post_save
-from django.dispatch import receiver
 from decimal import Decimal
 
 
@@ -142,28 +140,4 @@ class Movimiento(models.Model):
 
     def __str__(self):
         return f"{self.tipo} - {self.cantidad} unid. de {self.id_art.nombre} ({self.fecha_hora.strftime('%d/%m/%Y')})"
-
-
-@receiver(post_save, sender=Producto)
-def auto_inicializar_stock_producto(sender, instance, created, **kwargs):
-    if created:
-        sucursales = Sucursal.objects.all()
-        for suc in sucursales:
-            StockSucursal.objects.get_or_create(
-                id_art=instance,
-                id_suc=suc,
-                defaults={"cantidad_stock": 0, "stock_min": 0},
-            )
-
-
-@receiver(post_save, sender=Sucursal)
-def auto_inicializar_stock_sucursal(sender, instance, created, **kwargs):
-    if created:
-        productos = Producto.objects.all()
-        for prod in productos:
-            StockSucursal.objects.get_or_create(
-                id_art=prod,
-                id_suc=instance,
-                defaults={"cantidad_stock": 0, "stock_min": 0},
-            )
 
