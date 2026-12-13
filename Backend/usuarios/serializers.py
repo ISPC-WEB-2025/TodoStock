@@ -78,6 +78,24 @@ class UsuarioSerializer(serializers.ModelSerializer):
             "is_superuser": {"read_only": True},  # Solo el ORM puede modificar este campo
         }
 
+    def validate(self, attrs):
+        is_active_final = attrs.get(
+            "is_active", self.instance.is_active if self.instance else True
+        )
+        rol_final = attrs.get(
+            "rol", self.instance.rol if self.instance else None
+        )
+        es_superusuario = bool(self.instance and self.instance.is_superuser)
+
+        if is_active_final and rol_final is None and not es_superusuario:
+            raise serializers.ValidationError(
+                {
+                    "rol_id": "Debe asignarse un rol válido al activar o aprobar el usuario."
+                }
+            )
+
+        return attrs
+
     def create(self, validated_data):
         rol_asignado = validated_data.get("rol", None)
         # Solo el Super Administrador puede crear usuarios con rol ADMINISTRADOR (ADR-0008)
@@ -99,6 +117,7 @@ class UsuarioSerializer(serializers.ModelSerializer):
             fecha_nacimiento=validated_data["fecha_nacimiento"],
             password=password,
             rol=rol_asignado,
+            is_active=validated_data.get("is_active", True),
         )
         return user
 
