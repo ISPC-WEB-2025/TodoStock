@@ -939,5 +939,203 @@ class RolObligatorioActivacionTests(TestCase):
         self.assertIsNone(creado.rol)
 
 
+def _restar_anios(fecha, anios):
+    try:
+        return fecha.replace(year=fecha.year - anios)
+    except ValueError:
+        return fecha.replace(year=fecha.year - anios, day=28)
+
+
+class ValidacionFechaNacimientoTests(TestCase):
+    """
+    Tests de validación de fecha de nacimiento (#326):
+    - Rechaza fechas futuras.
+    - Rechaza menores de 18 años.
+    - Rechaza edades mayores a EDAD_MAXIMA (120 años).
+    - Aplica en registro, CRUD administrativo y autoservicio /me/.
+    """
+
+    def setUp(self):
+        from django.utils import timezone
+        from datetime import timedelta
+
+        self.client = APIClient()
+        self.hoy = timezone.localdate()
+        self.fecha_futura_manana = (self.hoy + timedelta(days=1)).isoformat()
+        self.fecha_menor_18 = (_restar_anios(self.hoy, 18) + timedelta(days=1)).isoformat()
+        self.fecha_exacta_18 = _restar_anios(self.hoy, 18).isoformat()
+        self.fecha_mayor_120 = _restar_anios(self.hoy, 121).isoformat()
+        self.fecha_valida_30 = _restar_anios(self.hoy, 30).isoformat()
+
+        self.role_admin, _ = Role.objects.get_or_create(
+            nombre="ADMINISTRADOR", defaults={"descripcion": "Rol Admin"}
+        )
+        self.role_emp, _ = Role.objects.get_or_create(
+            nombre="EMPLEADO", defaults={"descripcion": "Rol Empleado"}
+        )
+        self.admin = Usuario.objects.create_user(
+            email="admin_fdn@test.com",
+            nombre="Admin FDN",
+            dni="20000001",
+            fecha_nacimiento="1985-01-01",
+            password="AdminPassword1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=False,
+            is_active=True,
+        )
+        self.empleado = Usuario.objects.create_user(
+            email="emp_fdn@test.com",
+            nombre="Empleado FDN",
+            dni="20000002",
+            fecha_nacimiento="1995-05-05",
+            password="EmpleadoPassword1!",
+            rol=self.role_emp,
+            is_active=True,
+        )
+
+    def auth_as(self, user, raw_password):
+        login_resp = self.client.post(
+            "/api/usuarios/login/",
+            {"email": user.email, "password": raw_password},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_resp.data['access']}")
+
+    def test_registro_rechaza_fecha_futura_menor_18_y_mayor_120(self):
+        self.client.credentials()
+        casos_invalidos = [
+            ("fdn", self.fecha_futura_manana, "20000010"),
+            ("fecha_nacimiento", "2039-01-01", "20000011"),
+            ("fdn", self.fecha_menor_18, "20000012"),
+            ("fecha_nacimiento", "1850-01-01", "20000013"),
+            ("fdn", self.fecha_mayor_120, "20000014"),
+        ]
+        for campo, valor, dni in casos_invalidos:
+            resp = self.client.post(
+                "/api/usuarios/registro/",
+                {
+                    "nombre": "Test Registro",
+                    "email": f"reg_{dni}@test.com",
+                    "dni": dni,
+                    campo: valor,
+                    "password": "PasswordValida1!",
+                },
+                format="json",
+            )
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, msg=f"Fallo caso {campo}={valor}")
+            self.assertIn("detalles", resp.data)
+            self.assertIn("fecha_nacimiento", resp.data["detalles"])
+
+    def test_registro_acepta_18_exactos_y_edad_valida(self):
+        self.client.credentials()
+        resp_18 = self.client.post(
+            "/api/usuarios/registro/",
+            {
+                "nombre": "Justo 18",
+                "email": "justo18@test.com",
+                "dni": "20000020",
+                "fdn": self.fecha_exacta_18,
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_18.status_code, status.HTTP_201_CREATED)
+
+        resp_30 = self.client.post(
+            "/api/usuarios/registro/",
+            {
+                "nombre": "Edad 30",
+                "email": "edad30@test.com",
+                "dni": "20000021",
+                "fecha_nacimiento": self.fecha_valida_30,
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_30.status_code, status.HTTP_201_CREATED)
+
+    def test_admin_crud_usuarios_valida_fecha_nacimiento(self):
+        self.auth_as(self.admin, "AdminPassword1!")
+
+        for idx, fecha_bad in enumerate(["2039-01-01", self.fecha_menor_18, "1850-01-01"], start=1):
+            resp_post = self.client.post(
+                "/api/usuarios/",
+                {
+                    "email": f"bad_post_{idx}@test.com",
+                    "nombre": "Bad Post",
+                    "dni": f"2000003{idx}",
+                    "fecha_nacimiento": fecha_bad,
+                    "rol_id": self.role_emp.id,
+                    "password": "PasswordValida1!",
+                },
+                format="json",
+            )
+            self.assertEqual(resp_post.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("fecha_nacimiento", resp_post.data.get("detalle", {}))
+
+        resp_post_ok = self.client.post(
+            "/api/usuarios/",
+            {
+                "email": "ok_post_18@test.com",
+                "nombre": "Ok Post 18",
+                "dni": "20000039",
+                "fecha_nacimiento": self.fecha_exacta_18,
+                "rol_id": self.role_emp.id,
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_post_ok.status_code, status.HTTP_201_CREATED)
+
+        for fecha_bad in [self.fecha_futura_manana, self.fecha_menor_18, self.fecha_mayor_120]:
+            resp_patch = self.client.patch(
+                f"/api/usuarios/{self.empleado.id}/",
+                {"fecha_nacimiento": fecha_bad},
+                format="json",
+            )
+            self.assertEqual(resp_patch.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("fecha_nacimiento", resp_patch.data.get("detalle", {}))
+
+        resp_patch_ok = self.client.patch(
+            f"/api/usuarios/{self.empleado.id}/",
+            {"fecha_nacimiento": self.fecha_valida_30},
+            format="json",
+        )
+        self.assertEqual(resp_patch_ok.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertEqual(self.empleado.fecha_nacimiento.isoformat(), self.fecha_valida_30)
+
+    def test_perfil_me_valida_fecha_nacimiento(self):
+        self.auth_as(self.empleado, "EmpleadoPassword1!")
+
+        for fecha_bad in [self.fecha_futura_manana, self.fecha_menor_18, self.fecha_mayor_120]:
+            resp_bad = self.client.patch(
+                "/api/usuarios/me/",
+                {"fecha_nacimiento": fecha_bad},
+                format="json",
+            )
+            self.assertEqual(resp_bad.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn("fecha_nacimiento", resp_bad.data.get("detalle", {}))
+
+        resp_18 = self.client.patch(
+            "/api/usuarios/me/",
+            {"fecha_nacimiento": self.fecha_exacta_18},
+            format="json",
+        )
+        self.assertEqual(resp_18.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertEqual(self.empleado.fecha_nacimiento.isoformat(), self.fecha_exacta_18)
+
+        resp_30 = self.client.patch(
+            "/api/usuarios/me/",
+            {"fecha_nacimiento": self.fecha_valida_30},
+            format="json",
+        )
+        self.assertEqual(resp_30.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertEqual(self.empleado.fecha_nacimiento.isoformat(), self.fecha_valida_30)
+
+
 
 
