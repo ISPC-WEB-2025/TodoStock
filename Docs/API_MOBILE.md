@@ -136,8 +136,19 @@ Envía una consulta de soporte. Se registra en el log del servidor. No requiere 
 Lista todos los usuarios del sistema. Acceso exclusivo a Administradores (`es_admin=True` o `is_superuser=True`). Empleados reciben `403 Forbidden` (US14 / RNF-SEG).
 - Cada usuario incluye: `id`, `email`, `nombre`, `dni`, `fecha_nacimiento`, `rol`, `is_active`, `is_superuser`.
 
-#### `PUT /api/usuarios/<id>/`
-Edita un usuario. Solo admins. Para aprobar una cuenta, enviar `{ "is_active": true, "rol_id": 2 }`.
+#### `PATCH / PUT /api/usuarios/<id>/`
+Edita un usuario (solo admins). Usar `PATCH` para actualizaciones parciales (por ejemplo, aprobar una cuenta o editar campos puntuales) y `PUT` para reemplazo completo.
+- **Aprobación / activación de cuenta:** enviar `PATCH /api/usuarios/<id>/` con `{ "is_active": true, "rol_id": 2 }`.
+- **Validación de rol obligatorio:** ningún usuario (salvo `is_superuser=True`) puede quedar activo (`is_active: true`) sin rol asignado (`rol: null`). Si se intenta activar/aprobar o crear un usuario activo sin `rol_id` válido, o quitar el rol (`rol_id: null`) a un usuario activo, la API responde `400 Bad Request`:
+  ```json
+  {
+    "error": "Datos inválidos",
+    "detalle": {
+      "rol_id": ["Debe asignarse un rol válido al activar o aprobar el usuario."]
+    }
+  }
+  ```
+- **Casos permitidos:** las cuentas inactivas (`is_active: false`) pueden crearse o editarse manteniendo `rol: null`; las ediciones parciales (`PATCH`) sobre usuarios ya activos no requieren reenviar `rol_id`. Se preserva la jerarquía `ADR-0008` (solo `is_superuser` puede asignar `ADMINISTRADOR`).
 
 #### `DELETE /api/usuarios/<id>/`
 Baja lógica: `is_active = False` y asienta el evento `BAJA_USUARIO` en `LogAuditoria`. Solo admins. No borra el registro.
@@ -308,6 +319,13 @@ public interface ApiService {
     @GET("usuarios/")
     Call<List<UsuarioDto>> getUsuarios(@Header("Authorization") String token);
 
+    @PATCH("usuarios/{id}/")
+    Call<UsuarioDto> editarUsuarioParcial(
+        @Header("Authorization") String token,
+        @Path("id") int id,
+        @Body Map<String, Object> body
+    );
+
     @PUT("usuarios/{id}/")
     Call<UsuarioDto> editarUsuario(
         @Header("Authorization") String token,
@@ -443,7 +461,7 @@ api.login(new LoginRequest(email, password)).enqueue(new Callback<LoginResponse>
 | US05 — Alta de productos | `/api/inventario/productos/` | POST |
 | US06 — Traslados y salidas | `/api/inventario/movimientos/` | POST |
 | US07 — Registro de cuenta | `/api/usuarios/registro/` | POST |
-| US08 — Gestión de usuarios | `/api/usuarios/`, `/api/usuarios/roles/` | GET, PUT, DELETE |
+| US08 — Gestión de usuarios | `/api/usuarios/`, `/api/usuarios/roles/` | GET, POST, PUT, PATCH, DELETE |
 | US09 — Editar/eliminar productos | `/api/inventario/productos/<id>/` | PUT, DELETE |
 | US12 — Perfil propio | `/api/usuarios/me/` | GET, PATCH |
 | US11 — Baja de cuenta | `/api/usuarios/me/` | DELETE |

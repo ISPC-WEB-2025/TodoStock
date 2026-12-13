@@ -724,5 +724,220 @@ class AuditoriaSeguridadTests(TestCase):
         self.assertIn("60 segundos", log.descripcion)
 
 
+class RolObligatorioActivacionTests(TestCase):
+    """
+    Tests de validación de rol obligatorio al activar o mantener activa una cuenta (#321).
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.role_admin, _ = Role.objects.get_or_create(
+            nombre="ADMINISTRADOR", defaults={"descripcion": "Rol Admin"}
+        )
+        self.role_emp, _ = Role.objects.get_or_create(
+            nombre="EMPLEADO", defaults={"descripcion": "Rol Empleado"}
+        )
+        self.superadmin = Usuario.objects.create_user(
+            email="super_rol@test.com",
+            nombre="Super Admin Rol",
+            dni="10000001",
+            fecha_nacimiento="1980-01-01",
+            password="SuperPassword1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=True,
+            is_active=True,
+        )
+        self.admin_regular = Usuario.objects.create_user(
+            email="admin_rol@test.com",
+            nombre="Admin Regular Rol",
+            dni="10000002",
+            fecha_nacimiento="1985-05-05",
+            password="AdminRegular1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=False,
+            is_active=True,
+        )
+        self.usuario_pendiente = Usuario.objects.create_user(
+            email="pendiente_rol@test.com",
+            nombre="Pendiente Sin Rol",
+            dni="10000003",
+            fecha_nacimiento="1995-03-15",
+            password="PendientePass1!",
+            rol=None,
+            is_active=False,
+        )
+        self.usuario_activo = Usuario.objects.create_user(
+            email="activo_rol@test.com",
+            nombre="Activo Con Rol",
+            dni="10000004",
+            fecha_nacimiento="1992-07-20",
+            password="ActivoPass1!",
+            rol=self.role_emp,
+            is_active=True,
+        )
+
+    def auth_as(self, user, raw_password):
+        login_resp = self.client.post(
+            "/api/usuarios/login/",
+            {"email": user.email, "password": raw_password},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_resp.data['access']}")
+
+    def test_activar_usuario_sin_rol_retorna_400(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp = self.client.patch(
+            f"/api/usuarios/{self.usuario_pendiente.id}/",
+            {"is_active": True},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp.data.get("error"), "Datos inválidos")
+        self.assertIn("rol_id", resp.data.get("detalle", {}))
+        self.assertIn(
+            "Debe asignarse un rol válido al activar o aprobar el usuario.",
+            str(resp.data["detalle"]["rol_id"]),
+        )
+
+        self.usuario_pendiente.refresh_from_db()
+        self.assertFalse(self.usuario_pendiente.is_active)
+        self.assertIsNone(self.usuario_pendiente.rol)
+
+    def test_activar_usuario_con_rol_valido_patch_y_put_retorna_200(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp_patch = self.client.patch(
+            f"/api/usuarios/{self.usuario_pendiente.id}/",
+            {"is_active": True, "rol_id": self.role_emp.id},
+            format="json",
+        )
+        self.assertEqual(resp_patch.status_code, status.HTTP_200_OK)
+
+        self.usuario_pendiente.refresh_from_db()
+        self.assertTrue(self.usuario_pendiente.is_active)
+        self.assertEqual(self.usuario_pendiente.rol, self.role_emp)
+
+        otro_pendiente = Usuario.objects.create_user(
+            email="pendiente_put@test.com",
+            nombre="Pendiente Put",
+            dni="10000005",
+            fecha_nacimiento="1994-04-10",
+            password="PendientePass1!",
+            rol=None,
+            is_active=False,
+        )
+        resp_put = self.client.put(
+            f"/api/usuarios/{otro_pendiente.id}/",
+            {
+                "email": "pendiente_put@test.com",
+                "nombre": "Pendiente Put Aprobado",
+                "dni": "10000005",
+                "fecha_nacimiento": "1994-04-10",
+                "is_active": True,
+                "rol_id": self.role_emp.id,
+            },
+            format="json",
+        )
+        self.assertEqual(resp_put.status_code, status.HTTP_200_OK)
+
+        otro_pendiente.refresh_from_db()
+        self.assertTrue(otro_pendiente.is_active)
+        self.assertEqual(otro_pendiente.rol, self.role_emp)
+
+    def test_patch_parcial_usuario_activo_sin_rol_id_retorna_200(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp = self.client.patch(
+            f"/api/usuarios/{self.usuario_activo.id}/",
+            {
+                "nombre": "Nombre Editado",
+                "email": "nuevo_activo@test.com",
+                "dni": "77665544",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        self.usuario_activo.refresh_from_db()
+        self.assertEqual(self.usuario_activo.nombre, "Nombre Editado")
+        self.assertEqual(self.usuario_activo.email, "nuevo_activo@test.com")
+        self.assertEqual(self.usuario_activo.dni, "77665544")
+        self.assertEqual(self.usuario_activo.rol, self.role_emp)
+
+    def test_quitar_rol_a_usuario_activo_retorna_400(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp = self.client.patch(
+            f"/api/usuarios/{self.usuario_activo.id}/",
+            {"rol_id": None},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("rol_id", resp.data.get("detalle", {}))
+
+        self.usuario_activo.refresh_from_db()
+        self.assertEqual(self.usuario_activo.rol, self.role_emp)
+
+    def test_editar_datos_usuario_inactivo_sin_rol_retorna_200(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp = self.client.patch(
+            f"/api/usuarios/{self.usuario_pendiente.id}/",
+            {"nombre": "Pendiente Editado"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        self.usuario_pendiente.refresh_from_db()
+        self.assertEqual(self.usuario_pendiente.nombre, "Pendiente Editado")
+        self.assertFalse(self.usuario_pendiente.is_active)
+        self.assertIsNone(self.usuario_pendiente.rol)
+
+    def test_admin_regular_no_puede_activar_asignando_rol_admin(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp = self.client.patch(
+            f"/api/usuarios/{self.usuario_pendiente.id}/",
+            {"is_active": True, "rol_id": self.role_admin.id},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("rol_id", resp.data.get("detalle", {}))
+
+        self.usuario_pendiente.refresh_from_db()
+        self.assertFalse(self.usuario_pendiente.is_active)
+        self.assertIsNone(self.usuario_pendiente.rol)
+
+    def test_crear_usuario_activo_sin_rol_retorna_400_y_inactivo_sin_rol_201(self):
+        self.auth_as(self.admin_regular, "AdminRegular1!")
+        resp_activo = self.client.post(
+            "/api/usuarios/",
+            {
+                "email": "alta_sin_rol@test.com",
+                "nombre": "Alta Sin Rol",
+                "dni": "10000006",
+                "fecha_nacimiento": "1991-01-01",
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_activo.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("rol_id", resp_activo.data.get("detalle", {}))
+
+        resp_inactivo = self.client.post(
+            "/api/usuarios/",
+            {
+                "email": "alta_inactiva@test.com",
+                "nombre": "Alta Inactiva",
+                "dni": "10000007",
+                "fecha_nacimiento": "1991-01-01",
+                "password": "PasswordValida1!",
+                "is_active": False,
+            },
+            format="json",
+        )
+        self.assertEqual(resp_inactivo.status_code, status.HTTP_201_CREATED)
+        creado = Usuario.objects.get(email="alta_inactiva@test.com")
+        self.assertFalse(creado.is_active)
+        self.assertIsNone(creado.rol)
+
+
 
 

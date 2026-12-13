@@ -56,9 +56,9 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/usuarios/roles/` | Autenticado | **Listar roles del sistema.** Devuelve los roles existentes (`ADMINISTRADOR`, `EMPLEADO`). Muy útil para llenar desplegables/combos en formularios. |
 | `GET` | `/api/usuarios/` | Admin | **Listar todos los usuarios.** Devuelve el listado completo de usuarios registrados con su estado y rol. |
-| `POST` | `/api/usuarios/` | Admin | **Crear un usuario nuevo directamente.** Permite al administrador crear un usuario ya activo y con rol asignado. |
+| `POST` | `/api/usuarios/` | Admin | **Crear un usuario nuevo directamente.** Permite al administrador crear un usuario ya activo y con rol asignado. Requiere `rol_id` válido si se crea activo (retorna `400` sin rol, salvo que se indique `is_active: false`). |
 | `GET` | `/api/usuarios/<id>/` | Admin | **Ver detalle de un usuario.** Información completa de un usuario específico según su ID. |
-| `PUT` / `PATCH` | `/api/usuarios/<id>/` | Admin | **Editar usuario / Aprobar cuenta.** Permite cambiar datos de un usuario o **aprobarlo** enviando `{"is_active": true, "rol_id": 2}`. |
+| `PUT` / `PATCH` | `/api/usuarios/<id>/` | Admin | **Editar usuario / Aprobar cuenta.** Permite cambiar datos de un usuario o **aprobarlo** enviando `{"is_active": true, "rol_id": 2}`. Activar sin rol o enviar `rol_id: null` sobre una cuenta activa retorna `400 Bad Request` (`rol_id` en `detalle`), preservando ADR-0008. |
 | `DELETE` | `/api/usuarios/<id>/` | Admin | **Desactivar usuario.** Baja lógica de una cuenta (`is_active = False`). |
 | `POST` | `/api/usuarios/<id>/reset-password/` | Admin | **Restablecer contraseña de un usuario.** Permite a un administrador asignarle una nueva clave a un empleado que la haya olvidado. |
 
