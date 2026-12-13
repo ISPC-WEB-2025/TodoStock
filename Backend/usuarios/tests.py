@@ -635,13 +635,21 @@ class AuditoriaSeguridadTests(TestCase):
 
         self.empleado.refresh_from_db()
         self.assertFalse(self.empleado.is_active)
+        self.assertTrue(self.empleado.anonimizado)
 
+        email_anonimo = f"eliminado_{self.empleado.id}@anonimo.local"
         log = LogAuditoria.objects.filter(
-            evento="BAJA_CUENTA", usuario_email="empleado_auditoria@test.com"
+            evento="BAJA_CUENTA", usuario_email=email_anonimo
         ).first()
         self.assertIsNotNone(log)
         self.assertEqual(log.usuario, self.empleado)
+        self.assertIsNone(log.ip_origen)
         self.assertIn("Baja voluntaria", log.descripcion)
+        self.assertFalse(
+            LogAuditoria.objects.filter(
+                usuario_email__iexact="empleado_auditoria@test.com"
+            ).exists()
+        )
 
     def test_solo_admin_puede_consultar_auditoria(self):
         LogAuditoria.objects.create(
@@ -1135,6 +1143,548 @@ class ValidacionFechaNacimientoTests(TestCase):
         self.assertEqual(resp_30.status_code, status.HTTP_200_OK)
         self.empleado.refresh_from_db()
         self.assertEqual(self.empleado.fecha_nacimiento.isoformat(), self.fecha_valida_30)
+
+
+class CicloVidaYAnonimizacionTests(TestCase):
+    """
+    Tests integrales de ciclo de vida, anonimización (Opción A), filtros de padrón,
+    revocación de sesiones/tokens y diferenciación de 403 en login (#305, #313, ADR-0011).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from pathlib import Path
+        from django.db import connection
+
+        backend_dir = Path(__file__).resolve().parent.parent
+        for script_name in ["01_estructura.sql", "02_movimiento.sql"]:
+            sql_path = backend_dir / "scripts" / script_name
+            if sql_path.exists():
+                with connection.cursor() as cursor:
+                    with open(sql_path, "r", encoding="utf-8") as f:
+                        for stmt in f.read().split(";"):
+                            stmt = stmt.strip()
+                            if (
+                                stmt
+                                and not stmt.upper().startswith("DROP TABLE")
+                                and not stmt.upper().startswith("CREATE DATABASE")
+                                and not stmt.upper().startswith("USE ")
+                            ):
+                                try:
+                                    cursor.execute(stmt)
+                                except Exception:
+                                    pass
+
+    def setUp(self):
+        from django.utils import timezone
+
+        self.client = APIClient()
+        self.role_admin, _ = Role.objects.get_or_create(
+            nombre="ADMINISTRADOR", defaults={"descripcion": "Rol Admin"}
+        )
+        self.role_emp, _ = Role.objects.get_or_create(
+            nombre="EMPLEADO", defaults={"descripcion": "Rol Empleado"}
+        )
+        self.superadmin = Usuario.objects.create_user(
+            email="super_cv@test.com",
+            nombre="Super Admin CV",
+            dni="30000001",
+            fecha_nacimiento="1980-01-01",
+            password="SuperPassword1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=True,
+            is_active=True,
+        )
+        self.admin_regular = Usuario.objects.create_user(
+            email="admin_cv@test.com",
+            nombre="Admin Regular CV",
+            dni="30000002",
+            fecha_nacimiento="1985-05-05",
+            password="AdminPassword1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=False,
+            is_active=True,
+        )
+        self.otro_admin = Usuario.objects.create_user(
+            email="otro_admin_cv@test.com",
+            nombre="Otro Admin CV",
+            dni="30000003",
+            fecha_nacimiento="1987-07-07",
+            password="OtroAdminPass1!",
+            rol=self.role_admin,
+            is_staff=True,
+            is_superuser=False,
+            is_active=False,
+            fecha_baja=timezone.now(),
+        )
+        self.empleado = Usuario.objects.create_user(
+            email="emp_cv@test.com",
+            nombre="Empleado CV",
+            dni="30000004",
+            fecha_nacimiento="1992-04-12",
+            password="EmpleadoPass1!",
+            rol=self.role_emp,
+            is_active=True,
+        )
+        self.pendiente = Usuario.objects.create_user(
+            email="pendiente_cv@test.com",
+            nombre="Pendiente CV",
+            dni="30000005",
+            fecha_nacimiento="1996-08-20",
+            password="PendientePass1!",
+            rol=None,
+            is_active=False,
+        )
+        self.inactivo = Usuario.objects.create_user(
+            email="inactivo_cv@test.com",
+            nombre="Inactivo CV",
+            dni="30000006",
+            fecha_nacimiento="1993-02-14",
+            password="InactivoPass1!",
+            rol=self.role_emp,
+            is_active=False,
+            fecha_baja=timezone.now(),
+        )
+
+    def auth_as(self, user, raw_password):
+        login_resp = self.client.post(
+            "/api/usuarios/login/",
+            {"email": user.email, "password": raw_password},
+            format="json",
+        )
+        token = login_resp.data["access"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        return token
+
+    def test_baja_voluntaria_anonimiza_y_permite_re_registro(self):
+        id_original = self.empleado.id
+        email_original = self.empleado.email
+        dni_original = self.empleado.dni
+
+        self.auth_as(self.empleado, "EmpleadoPass1!")
+        resp = self.client.delete("/api/usuarios/me/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIn("anonimizados", resp.data["mensaje"])
+
+        self.empleado.refresh_from_db()
+        self.assertEqual(self.empleado.nombre, "Usuario eliminado")
+        self.assertEqual(self.empleado.email, f"eliminado_{id_original}@anonimo.local")
+        self.assertIsNone(self.empleado.dni)
+        self.assertIsNone(self.empleado.fecha_nacimiento)
+        self.assertIsNone(self.empleado.rol)
+        self.assertFalse(self.empleado.is_active)
+        self.assertFalse(self.empleado.is_staff)
+        self.assertTrue(self.empleado.anonimizado)
+        self.assertIsNotNone(self.empleado.fecha_baja)
+        self.assertFalse(self.empleado.has_usable_password())
+
+        # Re-registro con el mismo email y DNI -> 201 Created con nuevo ID
+        self.client.credentials()
+        resp_reg = self.client.post(
+            "/api/usuarios/registro/",
+            {
+                "nombre": "Empleado Reingreso",
+                "email": email_original,
+                "dni": dni_original,
+                "fdn": "1992-04-12",
+                "password": "NuevaPassword1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_reg.status_code, status.HTTP_201_CREATED)
+        nuevo = Usuario.objects.get(email=email_original)
+        self.assertNotEqual(nuevo.id, id_original)
+        self.assertEqual(nuevo.dni, dni_original)
+        self.assertFalse(nuevo.is_active)
+
+    def test_integridad_referencial_movimiento_tras_baja_voluntaria(self):
+        from django.utils import timezone
+        from inventario.models import Categoria, Producto, Sucursal, Movimiento
+
+        cat, _ = Categoria.objects.get_or_create(nombre="Cat Anon Test")
+        prod, _ = Producto.objects.get_or_create(
+            codigo="ANON-001",
+            defaults={
+                "nombre": "Producto Anon",
+                "precio_venta": 100,
+                "stock_min_global": 1,
+                "id_cat": cat,
+            },
+        )
+        suc, _ = Sucursal.objects.get_or_create(
+            nombre="Sucursal Anon",
+            defaults={"direccion": "Calle 123", "es_central": True},
+        )
+        mov = Movimiento.objects.create(
+            tipo="Salida",
+            fecha_hora=timezone.now(),
+            stock_previo=10,
+            cantidad=2,
+            motivo="Venta previa a baja",
+            id_art=prod,
+            id_suc=suc,
+            id_usuario=self.empleado,
+        )
+
+        self.auth_as(self.empleado, "EmpleadoPass1!")
+        resp = self.client.delete("/api/usuarios/me/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        mov.refresh_from_db()
+        self.assertEqual(mov.id_usuario_id, self.empleado.id)
+        self.empleado.refresh_from_db()
+        self.assertTrue(self.empleado.anonimizado)
+
+    def test_destroy_pendiente_vs_aprobado_y_reactivacion(self):
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+
+        # 1. Rechazar pendiente -> anonimiza y desaparece del listado (404 en detalle)
+        resp_pend = self.client.delete(f"/api/usuarios/{self.pendiente.id}/")
+        self.assertEqual(resp_pend.status_code, status.HTTP_200_OK)
+        self.pendiente.refresh_from_db()
+        self.assertTrue(self.pendiente.anonimizado)
+        self.assertEqual(self.pendiente.estado, "anonimizado")
+
+        resp_det = self.client.get(f"/api/usuarios/{self.pendiente.id}/")
+        self.assertEqual(resp_det.status_code, status.HTTP_404_NOT_FOUND)
+
+        # 2. Desactivar aprobado sin ?definitivo=true -> baja reversible con fecha_baja
+        resp_baja = self.client.delete(f"/api/usuarios/{self.empleado.id}/")
+        self.assertEqual(resp_baja.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertFalse(self.empleado.is_active)
+        self.assertFalse(self.empleado.anonimizado)
+        self.assertIsNotNone(self.empleado.fecha_baja)
+        self.assertEqual(self.empleado.estado, "inactivo")
+
+        # 3. Reactivar limpia fecha_baja
+        resp_react = self.client.patch(
+            f"/api/usuarios/{self.empleado.id}/",
+            {"is_active": True},
+            format="json",
+        )
+        self.assertEqual(resp_react.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertTrue(self.empleado.is_active)
+        self.assertIsNone(self.empleado.fecha_baja)
+        self.assertEqual(self.empleado.estado, "activo")
+
+    def test_destroy_definitivo_validaciones_y_blindaje_adr0008(self):
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+
+        # Activo con ?definitivo=true -> 400
+        resp_activo = self.client.delete(
+            f"/api/usuarios/{self.empleado.id}/?definitivo=true"
+        )
+        self.assertEqual(resp_activo.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Propia cuenta -> 400
+        resp_self = self.client.delete(
+            f"/api/usuarios/{self.admin_regular.id}/?definitivo=true"
+        )
+        self.assertEqual(resp_self.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Admin regular sobre otro admin -> 403
+        resp_otro_admin = self.client.delete(
+            f"/api/usuarios/{self.otro_admin.id}/?definitivo=true"
+        )
+        self.assertEqual(resp_otro_admin.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Admin regular sobre superuser -> 403
+        resp_super = self.client.delete(
+            f"/api/usuarios/{self.superadmin.id}/?definitivo=true"
+        )
+        self.assertEqual(resp_super.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Inactivo operativo con ?definitivo=true -> 200 y anonimiza
+        resp_ok = self.client.delete(
+            f"/api/usuarios/{self.inactivo.id}/?definitivo=true"
+        )
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        self.inactivo.refresh_from_db()
+        self.assertTrue(self.inactivo.anonimizado)
+        self.assertIsNone(self.inactivo.dni)
+
+    def test_patch_is_active_false_y_blindajes(self):
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+
+        # Desactivar empleado via PATCH -> setea fecha_baja y registra BAJA_USUARIO
+        resp_emp = self.client.patch(
+            f"/api/usuarios/{self.empleado.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(resp_emp.status_code, status.HTTP_200_OK)
+        self.empleado.refresh_from_db()
+        self.assertFalse(self.empleado.is_active)
+        self.assertIsNotNone(self.empleado.fecha_baja)
+        self.assertTrue(
+            LogAuditoria.objects.filter(
+                evento="BAJA_USUARIO", usuario=self.empleado
+            ).exists()
+        )
+
+        # Auto-desactivarse desde panel admin -> 400
+        resp_self = self.client.patch(
+            f"/api/usuarios/{self.admin_regular.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(resp_self.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Superadmin intentando desactivarse a sí mismo via PATCH -> 403
+        self.auth_as(self.superadmin, "SuperPassword1!")
+        resp_super = self.client.patch(
+            f"/api/usuarios/{self.superadmin.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(resp_super.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_reset_password_pendiente_retorna_400(self):
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+        resp = self.client.post(
+            f"/api/usuarios/{self.pendiente.id}/reset-password/",
+            {"nueva_password": "PasswordValida1!"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_exclusión_anonimizados_y_filtros_padron(self):
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+        self.client.delete(f"/api/usuarios/{self.inactivo.id}/?definitivo=true")
+
+        # Listado sin filtros excluye anonimizados
+        resp_todos = self.client.get("/api/usuarios/")
+        self.assertEqual(resp_todos.status_code, status.HTTP_200_OK)
+        ids_todos = {u["id"] for u in resp_todos.data}
+        self.assertNotIn(self.inactivo.id, ids_todos)
+        self.assertIn(self.empleado.id, ids_todos)
+        self.assertIn(self.pendiente.id, ids_todos)
+
+        # ?estado= singular y plural
+        for param in ["activo", "activos"]:
+            r = self.client.get(f"/api/usuarios/?estado={param}")
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
+            self.assertTrue(all(u["is_active"] for u in r.data))
+            self.assertIn(self.empleado.id, {u["id"] for u in r.data})
+
+        for param in ["pendiente", "pendientes"]:
+            r = self.client.get(f"/api/usuarios/?estado={param}")
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
+            self.assertEqual({u["id"] for u in r.data}, {self.pendiente.id})
+
+        for param in ["inactivo", "inactivos"]:
+            r = self.client.get(f"/api/usuarios/?estado={param}")
+            self.assertEqual(r.status_code, status.HTTP_200_OK)
+            self.assertEqual({u["id"] for u in r.data}, {self.otro_admin.id})
+
+        # ?is_active=
+        r_false = self.client.get("/api/usuarios/?is_active=false")
+        self.assertEqual(
+            {u["id"] for u in r_false.data}, {self.pendiente.id, self.otro_admin.id}
+        )
+
+        # ?search=
+        r_search = self.client.get("/api/usuarios/?search=30000004")
+        self.assertEqual({u["id"] for u in r_search.data}, {self.empleado.id})
+
+    def test_auditoria_opcion_a_limpia_logs_propios_y_terceros(self):
+        LogAuditoria.objects.create(
+            usuario=self.empleado,
+            usuario_email="emp_cv@test.com",
+            evento="LOGIN_EXITOSO",
+            descripcion="Inicio desde emp_cv@test.com",
+            ip_origen="192.168.1.99",
+        )
+        log_tercero = LogAuditoria.objects.create(
+            usuario=self.admin_regular,
+            usuario_email="admin_cv@test.com",
+            evento="CAMBIO_ROL",
+            descripcion="Admin modificó a EMP_CV@TEST.COM en sistema",
+            ip_origen="10.0.0.5",
+        )
+
+        self.auth_as(self.empleado, "EmpleadoPass1!")
+        resp = self.client.delete("/api/usuarios/me/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        email_anonimo = f"eliminado_{self.empleado.id}@anonimo.local"
+        self.assertFalse(
+            LogAuditoria.objects.filter(usuario_email__iexact="emp_cv@test.com").exists()
+        )
+        self.assertFalse(
+            LogAuditoria.objects.filter(descripcion__icontains="emp_cv@test.com").exists()
+        )
+        logs_propios = LogAuditoria.objects.filter(usuario=self.empleado)
+        self.assertTrue(logs_propios.exists())
+        for l in logs_propios:
+            self.assertEqual(l.usuario_email, email_anonimo)
+            self.assertIsNone(l.ip_origen)
+
+        log_tercero.refresh_from_db()
+        self.assertEqual(log_tercero.usuario_email, "admin_cv@test.com")
+        self.assertEqual(log_tercero.ip_origen, "10.0.0.5")
+        self.assertIn(email_anonimo, log_tercero.descripcion)
+
+    def test_revocacion_inmediata_jwt_y_authtoken_al_anonimizar(self):
+        from rest_framework.authtoken.models import Token
+
+        Token.objects.create(user=self.empleado)
+        jwt_access = self.auth_as(self.empleado, "EmpleadoPass1!")
+
+        resp_baja = self.client.delete("/api/usuarios/me/")
+        self.assertEqual(resp_baja.status_code, status.HTTP_200_OK)
+        self.assertFalse(Token.objects.filter(user=self.empleado).exists())
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {jwt_access}")
+        resp_me = self.client.get("/api/usuarios/me/")
+        self.assertEqual(resp_me.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_rechazo_dominio_reservado_anonimo_local(self):
+        # 1. Registro público
+        self.client.credentials()
+        resp_reg = self.client.post(
+            "/api/usuarios/registro/",
+            {
+                "nombre": "Dominio Reservado",
+                "email": "test@ANONIMO.LOCAL",
+                "dni": "30000088",
+                "fdn": "1990-01-01",
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_reg.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", resp_reg.data.get("detalles", {}))
+
+        # 2. Alta y edición admin
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+        resp_post = self.client.post(
+            "/api/usuarios/",
+            {
+                "nombre": "Admin Dominio",
+                "email": "otro@anonimo.local",
+                "dni": "30000089",
+                "fecha_nacimiento": "1990-01-01",
+                "rol_id": self.role_emp.id,
+                "password": "PasswordValida1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_post.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", resp_post.data.get("detalle", {}))
+
+        resp_patch = self.client.patch(
+            f"/api/usuarios/{self.empleado.id}/",
+            {"email": "cambio@Anonimo.Local"},
+            format="json",
+        )
+        self.assertEqual(resp_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", resp_patch.data.get("detalle", {}))
+
+    def test_login_diferencia_pendiente_desactivado_y_anonimizado(self):
+        # 1. Pendiente -> 403 pendiente_aprobacion
+        resp_pend = self.client.post(
+            "/api/usuarios/login/",
+            {"email": self.pendiente.email, "password": "PendientePass1!"},
+            format="json",
+        )
+        self.assertEqual(resp_pend.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp_pend.data.get("motivo"), "pendiente_aprobacion")
+
+        # 2. Inactivo -> 403 cuenta_desactivada
+        resp_inact = self.client.post(
+            "/api/usuarios/login/",
+            {"email": self.inactivo.email, "password": "InactivoPass1!"},
+            format="json",
+        )
+        self.assertEqual(resp_inact.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp_inact.data.get("motivo"), "cuenta_desactivada")
+
+        # 3. Caso borde: pendiente al que se asignó rol sin activar -> estado "inactivo" -> cuenta_desactivada
+        self.pendiente.rol = self.role_emp
+        self.pendiente.save(update_fields=["rol"])
+        self.assertEqual(self.pendiente.estado, "inactivo")
+        resp_borde = self.client.post(
+            "/api/usuarios/login/",
+            {"email": self.pendiente.email, "password": "PendientePass1!"},
+            format="json",
+        )
+        self.assertEqual(resp_borde.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp_borde.data.get("motivo"), "cuenta_desactivada")
+
+        # 4. Anonimizado -> 401
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+        self.client.delete(f"/api/usuarios/{self.inactivo.id}/?definitivo=true")
+        self.client.credentials()
+        resp_anon = self.client.post(
+            "/api/usuarios/login/",
+            {
+                "email": f"eliminado_{self.inactivo.id}@anonimo.local",
+                "password": "InactivoPass1!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_anon.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_rechaza_dni_y_fecha_null_o_vacio_en_todos_los_endpoints(self):
+        # 1. Registro público
+        self.client.credentials()
+        for campo_val in [{"dni": None}, {"dni": ""}, {"fecha_nacimiento": None}]:
+            payload = {
+                "nombre": "Null Test",
+                "email": "null_reg@test.com",
+                "dni": "30000090",
+                "fecha_nacimiento": "1992-01-01",
+                "password": "PasswordValida1!",
+            }
+            payload.update(campo_val)
+            r = self.client.post("/api/usuarios/registro/", payload, format="json")
+            self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Alta y edición admin (POST, PATCH y PUT)
+        self.auth_as(self.admin_regular, "AdminPassword1!")
+        for campo_val in [{"dni": None}, {"dni": ""}, {"fecha_nacimiento": None}]:
+            payload_post = {
+                "nombre": "Null Post",
+                "email": "null_post@test.com",
+                "dni": "30000091",
+                "fecha_nacimiento": "1992-01-01",
+                "rol_id": self.role_emp.id,
+                "password": "PasswordValida1!",
+            }
+            payload_post.update(campo_val)
+            r_post = self.client.post("/api/usuarios/", payload_post, format="json")
+            self.assertEqual(r_post.status_code, status.HTTP_400_BAD_REQUEST)
+
+            r_patch = self.client.patch(
+                f"/api/usuarios/{self.empleado.id}/", campo_val, format="json"
+            )
+            self.assertEqual(r_patch.status_code, status.HTTP_400_BAD_REQUEST)
+
+            payload_put = {
+                "email": self.empleado.email,
+                "nombre": self.empleado.nombre,
+                "dni": self.empleado.dni,
+                "fecha_nacimiento": "1992-04-12",
+                "is_active": True,
+                "rol_id": self.role_emp.id,
+            }
+            payload_put.update(campo_val)
+            r_put = self.client.put(
+                f"/api/usuarios/{self.empleado.id}/", payload_put, format="json"
+            )
+            self.assertEqual(r_put.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Perfil propio /me/
+        self.auth_as(self.empleado, "EmpleadoPass1!")
+        for campo_val in [{"dni": None}, {"dni": ""}, {"fecha_nacimiento": None}]:
+            r_me = self.client.patch("/api/usuarios/me/", campo_val, format="json")
+            self.assertEqual(r_me.status_code, status.HTTP_400_BAD_REQUEST)
 
 
 

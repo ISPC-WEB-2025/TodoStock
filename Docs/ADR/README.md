@@ -49,4 +49,5 @@ Los ADRs registran decisiones de arquitectura, no el progreso del backlog:
 | **0008** | [Blindaje de jerarquía administrativa, autoservicio de perfil y superusuario](./0008-blindaje-jerarquia-admin-y-autoservicio-perfil.md) | `Aceptado` | `feature/blindaje-jerarquia-admin-perfil` |
 | **0009** | [Modelo de Log de Auditoría Desacoplado y Registro de Eventos de Seguridad](./0009-modelo-log-auditoria-desacoplado.md) | `Aceptado` | `feature/log-auditoria-seguridad` |
 | **0010** | [Baja Lógica de Productos y Preservación de Trazabilidad](./0010-baja-logica-productos.md) | `Propuesto` | `feature/baja-logica-productos-322` |
+| **0011** | [Ciclo de Vida y Anonimización de Usuarios](./0011-ciclo-vida-y-anonimizacion-usuarios.md) | `Aceptado` | `feature/anonimizacion-ciclo-vida-usuarios` |
 

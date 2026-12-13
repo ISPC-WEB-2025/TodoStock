@@ -19,6 +19,8 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework import serializers
 from django.db import IntegrityError
+from django.db.models import Q
+from django.utils import timezone
 from .models import Usuario, Role, LogAuditoria
 from .serializers import (
     UsuarioSerializer,
@@ -29,7 +31,7 @@ from .serializers import (
     LogAuditoriaSerializer,
     validar_password_robusta,
 )
-from .services import registrar_auditoria
+from .services import registrar_auditoria, anonimizar_usuario
 from rest_framework.permissions import BasePermission, SAFE_METHODS
 
 logger = logging.getLogger(__name__)
@@ -180,17 +182,49 @@ class LoginUsuarioView(APIView):
         user = authenticate(request, email=email, password=password)
 
         if user is not None:
-            # 3. Guardia: si la cuenta existe pero está inactiva (pendiente de aprobación)
+            # 3. Guardia: si la cuenta está inactiva, distinguir estado (ADR-0011 / #313)
             if not user.is_active:
+                estado_usuario = user.estado
+                if estado_usuario == "anonimizado":
+                    registrar_auditoria(
+                        evento="LOGIN_FALLIDO",
+                        email=email or "desconocido",
+                        descripcion="Intento de inicio de sesión fallido sobre cuenta anonimizada.",
+                        request=request,
+                    )
+                    return Response(
+                        {"error": "Email o contraseña incorrectos."},
+                        status=status.HTTP_401_UNAUTHORIZED,
+                    )
+
+                if estado_usuario == "pendiente":
+                    registrar_auditoria(
+                        evento="LOGIN_FALLIDO",
+                        usuario=user,
+                        email=user.email,
+                        descripcion="Intento de acceso rechazado: cuenta pendiente de aprobación.",
+                        request=request,
+                    )
+                    return Response(
+                        {
+                            "error": "Cuenta pendiente de aprobación por el administrador.",
+                            "motivo": "pendiente_aprobacion",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
                 registrar_auditoria(
                     evento="LOGIN_FALLIDO",
                     usuario=user,
                     email=user.email,
-                    descripcion="Intento de acceso rechazado: cuenta inactiva o pendiente de aprobación.",
+                    descripcion="Intento de acceso rechazado: cuenta desactivada administrativamente.",
                     request=request,
                 )
                 return Response(
-                    {"error": "Cuenta pendiente de aprobación por el administrador."},
+                    {
+                        "error": "Tu cuenta fue desactivada por el administrador.",
+                        "motivo": "cuenta_desactivada",
+                    },
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
@@ -281,13 +315,73 @@ class RegistroUsuarioView(APIView):
 
 
 
-# --- VISTA DEL CRUD DE USUARIOS (TK58 / ADR-0008 / US14) ---
+# --- VISTA DEL CRUD DE USUARIOS (TK58 / ADR-0008 / ADR-0011 / US14) ---
 class UserViewSet(viewsets.ModelViewSet):
-    queryset = Usuario.objects.all()
+    queryset = Usuario.objects.filter(anonimizado=False).select_related("rol").order_by("id")
     serializer_class = UsuarioSerializer
     permission_classes = [
         EsAdminPadronUsuarios
     ]  # Solo los administradores pueden listar y gestionar el padrón de usuarios (US14/RNF-SEG)
+
+    def get_queryset(self):
+        queryset = (
+            Usuario.objects.filter(anonimizado=False)
+            .select_related("rol")
+            .order_by("id")
+        )
+
+        estado_param = (self.request.query_params.get("estado") or "").strip().lower()
+        if estado_param in ("activo", "activos"):
+            queryset = queryset.filter(is_active=True)
+        elif estado_param in ("pendiente", "pendientes"):
+            queryset = queryset.filter(
+                is_active=False, rol__isnull=True, fecha_baja__isnull=True
+            )
+        elif estado_param in ("inactivo", "inactivos"):
+            queryset = queryset.filter(is_active=False).filter(
+                Q(fecha_baja__isnull=False) | Q(rol__isnull=False)
+            )
+
+        is_active_param = (
+            self.request.query_params.get("is_active") or ""
+        ).strip().lower()
+        if is_active_param == "true":
+            queryset = queryset.filter(is_active=True)
+        elif is_active_param == "false":
+            queryset = queryset.filter(is_active=False)
+
+        search_param = (self.request.query_params.get("search") or "").strip()
+        if search_param:
+            queryset = queryset.filter(
+                Q(nombre__icontains=search_param)
+                | Q(email__icontains=search_param)
+                | Q(dni__icontains=search_param)
+            )
+
+        return queryset
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+
+        if serializer.validated_data.get("is_active") is False:
+            if instance.is_superuser:
+                return Response(
+                    {"error": "No se puede desactivar la cuenta del Super Administrador principal."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if instance == request.user:
+                return Response(
+                    {
+                        "error": "No puedes desactivar tu propia cuenta desde el panel administrativo. Utiliza 'Mi Perfil' para darte de baja."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        self.perform_update(serializer)
+        return Response(serializer.data)
 
     def perform_update(self, serializer):
         usuario_previo = self.get_object()
@@ -309,6 +403,9 @@ class UserViewSet(viewsets.ModelViewSet):
             )
 
         if not activo_previo and activo_nuevo:
+            if instancia.fecha_baja is not None:
+                instancia.fecha_baja = None
+                instancia.save(update_fields=["fecha_baja"])
             registrar_auditoria(
                 evento="ALTA_USUARIO",
                 usuario=instancia,
@@ -316,12 +413,85 @@ class UserViewSet(viewsets.ModelViewSet):
                 descripcion=f"Cuenta activada/aprobada por {self.request.user.email}.",
                 request=self.request,
             )
+        elif activo_previo and not activo_nuevo:
+            instancia.fecha_baja = timezone.now()
+            instancia.save(update_fields=["fecha_baja"])
+            registrar_auditoria(
+                evento="BAJA_USUARIO",
+                usuario=instancia,
+                email=instancia.email,
+                descripcion=f"Usuario desactivado administrativamente por {self.request.user.email}.",
+                request=self.request,
+            )
 
-    # Sobreescribimos solo destroy para no borrar sino desactivar
     def destroy(self, request, *args, **kwargs):
         usuario = self.get_object()
+        definitivo = (
+            request.query_params.get("definitivo") or ""
+        ).strip().lower() == "true"
+
+        if definitivo:
+            if usuario.is_superuser:
+                return Response(
+                    {"error": "No se puede eliminar la cuenta del Super Administrador principal."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if usuario == request.user:
+                return Response(
+                    {
+                        "error": "No puedes eliminar tu propia cuenta desde el panel administrativo. Utiliza 'Mi Perfil' para darte de baja."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if getattr(usuario, "es_admin", False) and not getattr(
+                request.user, "is_superuser", False
+            ):
+                return Response(
+                    {"error": "Acción reservada al Super Administrador."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if usuario.is_active:
+                return Response(
+                    {"error": "Debe desactivar el usuario antes de eliminarlo definitivamente."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            anonimizar_usuario(
+                usuario,
+                request=request,
+                evento="BAJA_USUARIO",
+                descripcion=f"Usuario eliminado y anonimizado definitivamente por {request.user.email}.",
+            )
+            return Response(
+                {"mensaje": "Usuario eliminado y anonimizado definitivamente."},
+                status=status.HTTP_200_OK,
+            )
+
+        # Solicitud pendiente: rechazar y anonimizar (saca del padrón y libera email/DNI)
+        if not usuario.is_active and usuario.rol is None:
+            anonimizar_usuario(
+                usuario,
+                request=request,
+                evento="BAJA_USUARIO",
+                descripcion=f"Solicitud pendiente rechazada y anonimizada por {request.user.email}.",
+            )
+            return Response(
+                {"mensaje": "Solicitud pendiente rechazada y anonimizada."},
+                status=status.HTTP_200_OK,
+            )
+
+        if usuario == request.user:
+            return Response(
+                {
+                    "error": "No puedes desactivar tu propia cuenta desde el panel administrativo. Utiliza 'Mi Perfil' para darte de baja."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Usuario aprobado: baja administrativa reversible
         usuario.is_active = False
-        usuario.save()
+        usuario.fecha_baja = timezone.now()
+        usuario.save(update_fields=["is_active", "fecha_baja"])
         registrar_auditoria(
             evento="BAJA_USUARIO",
             usuario=usuario,
@@ -368,21 +538,12 @@ class UserViewSet(viewsets.ModelViewSet):
                     {"error": "No se puede desactivar la cuenta del Super Administrador principal."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
-            user_a_desactivar = request.user
-            user_email = user_a_desactivar.email
-            user_a_desactivar.is_active = False
-            user_a_desactivar.save()
-
-            registrar_auditoria(
-                evento="BAJA_CUENTA",
-                usuario=user_a_desactivar,
-                email=user_email,
-                descripcion=f"Baja voluntaria de cuenta solicitada por el propio usuario ({user_email}).",
-                request=request,
-            )
+            anonimizar_usuario(request.user, request=request, evento="BAJA_CUENTA")
 
             return Response(
-                {"mensaje": "Cuenta desactivada. El administrador puede reactivarla cuando lo solicites."},
+                {
+                    "mensaje": "Tu cuenta fue eliminada y tus datos personales fueron anonimizados de forma definitiva."
+                },
                 status=status.HTTP_200_OK,
             )
 
@@ -447,6 +608,13 @@ class UserViewSet(viewsets.ModelViewSet):
         El reseteo de cuentas ADMINISTRADOR o Superusuario está reservado al Super Administrador.
         """
         usuario = self.get_object()
+        if usuario.estado == "pendiente":
+            return Response(
+                {
+                    "error": "No se puede restablecer la contraseña de una solicitud pendiente de aprobación."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if usuario == request.user:
             return Response(
                 {
