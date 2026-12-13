@@ -71,10 +71,13 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
     dni = models.CharField(
         max_length=20,
         unique=True,
+        null=True,
         validators=[RegexValidator(r"^\d{7,8}$")],
         help_text="Número de documento, tiene que ser único y tener entre 7 u 8 dígitos.",
     )
-    fecha_nacimiento = models.DateField(help_text="Fecha de nacimiento.")
+    fecha_nacimiento = models.DateField(
+        null=True, help_text="Fecha de nacimiento."
+    )
     rol = models.ForeignKey(
         Role, on_delete=models.CASCADE, related_name="users", null=True, blank=True
     )
@@ -82,6 +85,10 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
     # Campos requeridos por Django Auth
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
+
+    # Ciclo de vida y anonimización (#305 / #313 / ADR-0011)
+    anonimizado = models.BooleanField(default=False, db_index=True)
+    fecha_baja = models.DateTimeField(null=True, blank=True)
 
     objects = UsuarioManager()
 
@@ -119,6 +126,17 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
             "ventas",
             "deposito",
         ]
+
+    @property
+    def estado(self) -> str:
+        """Estado derivado del ciclo de vida del usuario (ADR-0011)."""
+        if self.anonimizado:
+            return "anonimizado"
+        if self.is_active:
+            return "activo"
+        if self.rol_id is None and self.fecha_baja is None:
+            return "pendiente"
+        return "inactivo"
 
 
 class LogAuditoria(models.Model):

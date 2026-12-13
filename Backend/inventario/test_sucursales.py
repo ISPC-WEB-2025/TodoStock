@@ -68,8 +68,8 @@ class SucursalTests(TestCase):
             id_cat=self.categoria,
         )
 
-    def test_creacion_sucursal_y_auto_inicializacion(self):
-        """Al crear una nueva sucursal, debe auto-inicializar StockSucursal en 0 para los productos existentes."""
+    def test_creacion_sucursal_no_auto_inicializa_stock(self):
+        """Al crear una nueva sucursal, no debe auto-inicializar filas vacías en StockSucursal."""
         response = self.client.post(
             "/api/inventario/sucursales/",
             {"nombre": "Sede Centro", "direccion": "Av. Colón 1234"},
@@ -78,35 +78,38 @@ class SucursalTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         suc_id = response.data["id_suc"]
 
-        # Verificar que se creó StockSucursal
-        stock = StockSucursal.objects.filter(id_suc_id=suc_id, id_art=self.producto)
-        self.assertTrue(stock.exists())
-        self.assertEqual(stock.first().cantidad_stock, 0)
-        self.assertEqual(stock.first().stock_min, 0)
+        # Verificar que no se creó ninguna fila vacía en StockSucursal
+        self.assertFalse(StockSucursal.objects.filter(id_suc_id=suc_id).exists())
 
     def test_metricas_sucursal_en_serializer(self):
         """Verificar el cálculo de total_articulos, articulos_con_stock, articulos_sin_stock y articulos_alerta."""
         suc = Sucursal.objects.create(nombre="Sede Norte", direccion="Ruta 9 Km 10")
-        StockSucursal.objects.filter(id_suc=suc).update(stock_min=0, cantidad_stock=0)
-        stock = StockSucursal.objects.get(id_suc=suc, id_art=self.producto)
-        stock.cantidad_stock = 5
-        stock.stock_min = 10  # En alerta (5 <= 10)
-        stock.save()
+        prod_agotado = Producto.objects.create(
+            nombre="Amoladora Angular",
+            codigo="AMO-001",
+            precio_venta=35000,
+            id_cat=self.categoria,
+        )
+        StockSucursal.objects.create(
+            id_suc=suc, id_art=self.producto, cantidad_stock=5, stock_min=10  # En alerta (5 <= 10)
+        )
+        StockSucursal.objects.create(
+            id_suc=suc, id_art=prod_agotado, cantidad_stock=0, stock_min=0  # Sin stock
+        )
 
-        total_prods = Producto.objects.count()
         response = self.client.get(f"/api/inventario/sucursales/{suc.pk}/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["total_articulos"], total_prods)
+        self.assertEqual(response.data["total_articulos"], 2)
         self.assertEqual(response.data["articulos_con_stock"], 1)
-        self.assertEqual(response.data["articulos_sin_stock"], total_prods - 1)
+        self.assertEqual(response.data["articulos_sin_stock"], 1)
         self.assertEqual(response.data["articulos_alerta"], 1)
 
     def test_bloqueo_eliminacion_con_stock_activo(self):
         """No debe permitir eliminar una sucursal si tiene existencias físicas > 0."""
         suc = Sucursal.objects.create(nombre="Sede Sur", direccion="Av. Vélez Sársfield 500")
-        stock = StockSucursal.objects.get(id_suc=suc, id_art=self.producto)
-        stock.cantidad_stock = 15
-        stock.save()
+        StockSucursal.objects.create(
+            id_suc=suc, id_art=self.producto, cantidad_stock=15, stock_min=0
+        )
 
         response = self.client.delete(f"/api/inventario/sucursales/{suc.pk}/")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

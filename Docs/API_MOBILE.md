@@ -62,10 +62,16 @@ Inicia sesión y retorna tokens JWT y datos del perfil para poblar el menú prin
     "es_empleado": true
   }
   ```
-- **Respuesta 403 si cuenta inactiva (pendiente de aprobación):**
-  ```json
-  { "error": "Cuenta pendiente de aprobación por el administrador." }
-  ```
+- **Respuesta 403 si cuenta inactiva (`#313` / `ADR-0011`):** incluye el campo `"motivo"` para distinguir el estado:
+  - Solicitud pendiente de aprobación:
+    ```json
+    { "error": "Cuenta pendiente de aprobación por el administrador.", "motivo": "pendiente_aprobacion" }
+    ```
+  - Cuenta desactivada administrativamente:
+    ```json
+    { "error": "Tu cuenta fue desactivada por el administrador.", "motivo": "cuenta_desactivada" }
+    ```
+- **Cuenta anonimizada (`DELETE /me/` o `?definitivo=true`):** retorna `401 Unauthorized` (`{"error": "Email o contraseña incorrectos."}`).
 
 #### `POST /api/usuarios/token/refresh/`
 Renueva un access token expirado.
@@ -93,11 +99,12 @@ Perfil completo del usuario autenticado. Usarlo al iniciar la app con token guar
 #### `PATCH /api/usuarios/me/`
 Actualiza los datos personales propios. Campos sensibles (`rol`, `email`, `is_active`, `is_superuser`) son ignorados aunque lleguen en el body (US12, ADR-0008).
 - **Body (todos opcionales):** `{ "nombre": "Nuevo nombre", "dni": "35000001", "fecha_nacimiento": "1990-05-20" }`
+- **Validación de `fecha_nacimiento`:** no puede ser futura y la edad debe estar entre **18 y 120 años** (`EDAD_MAXIMA = 120`). En caso contrario responde `400 Bad Request` con `"fecha_nacimiento"` dentro de `detalle`.
 - **Respuesta 200:** perfil actualizado.
 
 #### `DELETE /api/usuarios/me/`
-Desactiva la cuenta propia (`is_active = False`) y registra automáticamente el evento `BAJA_CUENTA` en la tabla `LogAuditoria` con fecha y usuario (TK51/TK59). No borra el registro. El admin puede reactivarla (US11).
-- **Respuesta 200:** `{ "mensaje": "Cuenta desactivada. El administrador puede reactivarla cuando lo solicites." }`
+Baja voluntaria y anonimización definitiva (**Opción A — `ADR-0011`**): reemplaza datos personales (`nombre = "Usuario eliminado"`, `email = "eliminado_<id>@anonimo.local"`, `dni = null`, `fecha_nacimiento = null`, `rol = null`), inutiliza la contraseña, revoca tokens, limpia PII e `ip_origen` en `LogAuditoria` y asienta `BAJA_CUENTA`. Preserva FKs históricas en `MOVIMIENTO` y libera `email`/`dni` para re-registro. No disponible para `is_superuser` (`403`).
+- **Respuesta 200:** `{ "mensaje": "Tu cuenta fue eliminada y tus datos personales fueron anonimizados de forma definitiva." }`
 
 #### `POST /api/usuarios/me/change-password/`
 Permite al usuario autenticado cambiar su propia contraseña (US12 / ADR-0008).
@@ -115,7 +122,9 @@ Permite al usuario autenticado cambiar su propia contraseña (US12 / ADR-0008).
 
 #### `POST /api/usuarios/registro/`
 Registro de usuario nuevo. La cuenta queda inactiva hasta que un admin la apruebe (US07).
-- **Body:** `{ "nombre": "...", "email": "...", "dni": "12345678", "fdn": "1995-03-15", "password": "..." }`
+- **Body:** `{ "nombre": "...", "email": "...", "dni": "12345678", "fdn": "1995-03-15", "password": "..." }` *(acepta `fdn` o `fecha_nacimiento`)*.
+- **Dominio reservado:** rechaza con `400` cualquier correo terminado en `@anonimo.local`.
+- **Validación de fecha de nacimiento:** rechaza fechas futuras, menores de **18 años** y edades mayores a **120 años** (`400 Bad Request` con `"fecha_nacimiento"` dentro de `detalles`).
 - **Respuesta 201:** `{ "mensaje": "Cuenta creada. Aguardá la aprobación del administrador para poder ingresar." }`
 
 #### `POST /api/usuarios/contacto/`
@@ -133,17 +142,36 @@ Envía una consulta de soporte. Se registra en el log del servidor. No requiere 
 - **Desacople de contraseñas:** El endpoint `PUT/PATCH /api/usuarios/<id>/` ignora el campo `password`. La gestión de contraseñas de terceros se canaliza exclusivamente por `/reset-password/`.
 
 #### `GET /api/usuarios/`
-Lista todos los usuarios del sistema. Acceso exclusivo a Administradores (`es_admin=True` o `is_superuser=True`). Empleados reciben `403 Forbidden` (US14 / RNF-SEG).
-- Cada usuario incluye: `id`, `email`, `nombre`, `dni`, `fecha_nacimiento`, `rol`, `is_active`, `is_superuser`.
+Lista los usuarios no anonimizados del sistema (`anonimizado=False`). Acceso exclusivo a Administradores (`es_admin=True` o `is_superuser=True`). Empleados reciben `403 Forbidden` (US14 / RNF-SEG).
+- Cada usuario incluye: `id`, `email`, `nombre`, `dni`, `fecha_nacimiento`, `rol`, `is_active`, `is_superuser`, `anonimizado`, `fecha_baja`, `estado` (`"activo"`, `"pendiente"`, `"inactivo"`).
+- **Query params opcionales:**
+  - `?estado=activo|activos|pendiente|pendientes|inactivo|inactivos|todos` (acepta singular y plural).
+  - `?is_active=true|false`
+  - `?search=<texto>` (busca case-insensitive en `nombre`, `email` o `dni`).
 
-#### `PUT /api/usuarios/<id>/`
-Edita un usuario. Solo admins. Para aprobar una cuenta, enviar `{ "is_active": true, "rol_id": 2 }`.
+#### `PATCH / PUT /api/usuarios/<id>/`
+Edita un usuario (solo admins). Usar `PATCH` para actualizaciones parciales (por ejemplo, aprobar una cuenta o editar campos puntuales) y `PUT` para reemplazo completo.
+- **Aprobación / activación de cuenta:** enviar `PATCH /api/usuarios/<id>/` con `{ "is_active": true, "rol_id": 2 }`.
+- **Validación de rol obligatorio:** ningún usuario (salvo `is_superuser=True`) puede quedar activo (`is_active: true`) sin rol asignado (`rol: null`). Si se intenta activar/aprobar o crear un usuario activo sin `rol_id` válido, o quitar el rol (`rol_id: null`) a un usuario activo, la API responde `400 Bad Request`:
+  ```json
+  {
+    "error": "Datos inválidos",
+    "detalle": {
+      "rol_id": ["Debe asignarse un rol válido al activar o aprobar el usuario."]
+    }
+  }
+  ```
+- **Casos permitidos:** las cuentas inactivas (`is_active: false`) pueden crearse o editarse manteniendo `rol: null`; las ediciones parciales (`PATCH`) sobre usuarios ya activos no requieren reenviar `rol_id`. Se preserva la jerarquía `ADR-0008` (solo `is_superuser` puede asignar `ADMINISTRADOR`). Al desactivar vía `PATCH {"is_active": false}` se bloquea `is_superuser` (`403`) y la auto-desactivación (`400`), se setea `fecha_baja` y se registra `BAJA_USUARIO`; al reactivar se limpia `fecha_baja=null`.
+- **Validación de `fecha_nacimiento` (`POST` / `PATCH` / `PUT`):** no puede ser futura y la edad debe estar entre **18 y 120 años** (`400 Bad Request` con `"fecha_nacimiento"` en `detalle`). Rechaza `dni: null`, `dni: ""`, `fecha_nacimiento: null` y correos `@anonimo.local`.
 
 #### `DELETE /api/usuarios/<id>/`
-Baja lógica: `is_active = False` y asienta el evento `BAJA_USUARIO` en `LogAuditoria`. Solo admins. No borra el registro.
+Comportamiento según estado y query param `?definitivo=true` (`ADR-0011`):
+- **Sobre solicitud `pendiente`:** rechaza y anonimiza (`BAJA_USUARIO`), sacándola del padrón y liberando email/DNI (`200 OK`).
+- **Sobre usuario aprobado (sin `?definitivo=true`):** baja administrativa reversible (`is_active = False`, setea `fecha_baja`, conserva datos y rol, audita `BAJA_USUARIO`).
+- **Con `?definitivo=true`:** elimina y anonimiza definitivamente (Opción A). Exige que la cuenta esté inactiva (`400` si está activa) y respeta blindaje `ADR-0008` (`403` superuser / admin-vs-admin, `400` cuenta propia).
 
 #### `POST /api/usuarios/<id>/reset-password/`
-Reseteo administrativo de contraseña. Solo admins sobre cuentas operativas. Superadmin sobre cualquier cuenta.
+Reseteo administrativo de contraseña. Solo admins sobre cuentas operativas; superadmin sobre cualquier cuenta. Rechaza con `400 Bad Request` si la cuenta está en estado `pendiente`.
 
 ---
 
@@ -192,7 +220,7 @@ Lista los roles disponibles para poblar selectores en la app (US08). Solo lectur
 Lista todas las sucursales activas con métricas de stock. Útil para la pantalla de selección de sucursal activa (US02).
 
 #### `GET /api/inventario/sucursales/<id>/inventario/?solo_con_stock=true&search=texto`
-Inventario de una sucursal con alertas de umbral (US03).
+Inventario de una sucursal con alertas de umbral (US03 / `ADR-0012`). Devuelve únicamente los productos que poseen registro de stock en esa sede (activos o agotados en `0` tras haber tenido stock; las sucursales nuevas inician vacías hasta recibir un ingreso o traslado, heredando `stock_min_global` como umbral inicial). El filtro `?solo_con_stock=true` excluye los ítems agotados en `0`.
 - **Respuesta 200 (cada ítem):**
   ```json
   {
@@ -223,7 +251,10 @@ Alta de producto nuevo. Solo admins (US05).
 Edición de producto existente (US09).
 
 #### `DELETE /api/inventario/productos/<id>/`
-Elimina un producto. Si tiene stock o movimientos: retorna `400` con mensaje descriptivo (no `500`).
+Elimina físicamente un producto del catálogo (`204 No Content`, liberando su `codigo` SKU) cuando no posee existencias activas (`cantidad_stock > 0`) ni movimientos históricos registrados, limpiando en forma atómica filas residuales de `StockSucursal` en `0` y enlaces `ProductoProveedor` (`ADR-0012`).
+- **Si tiene stock > 0:** retorna `400 Bad Request` indicando existencias activas.
+- **Si tiene movimientos históricos (con stock en `0`):** retorna `400 Bad Request` indicando historial registrado (baja lógica prevista en `#322`).
+- **Si no existe:** retorna `404 Not Found`. Solo accesible para Administradores (`403` para `EMPLEADO`).
 
 #### `GET /api/inventario/productos/<id>/stock/`
 Stock del producto en todas las sucursales.
@@ -307,6 +338,13 @@ public interface ApiService {
     // --- Usuarios (admin) ---
     @GET("usuarios/")
     Call<List<UsuarioDto>> getUsuarios(@Header("Authorization") String token);
+
+    @PATCH("usuarios/{id}/")
+    Call<UsuarioDto> editarUsuarioParcial(
+        @Header("Authorization") String token,
+        @Path("id") int id,
+        @Body Map<String, Object> body
+    );
 
     @PUT("usuarios/{id}/")
     Call<UsuarioDto> editarUsuario(
@@ -443,7 +481,7 @@ api.login(new LoginRequest(email, password)).enqueue(new Callback<LoginResponse>
 | US05 — Alta de productos | `/api/inventario/productos/` | POST |
 | US06 — Traslados y salidas | `/api/inventario/movimientos/` | POST |
 | US07 — Registro de cuenta | `/api/usuarios/registro/` | POST |
-| US08 — Gestión de usuarios | `/api/usuarios/`, `/api/usuarios/roles/` | GET, PUT, DELETE |
+| US08 — Gestión de usuarios | `/api/usuarios/`, `/api/usuarios/roles/` | GET, POST, PUT, PATCH, DELETE |
 | US09 — Editar/eliminar productos | `/api/inventario/productos/<id>/` | PUT, DELETE |
 | US12 — Perfil propio | `/api/usuarios/me/` | GET, PATCH |
 | US11 — Baja de cuenta | `/api/usuarios/me/` | DELETE |

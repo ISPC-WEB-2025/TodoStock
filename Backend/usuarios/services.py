@@ -1,6 +1,11 @@
 import logging
+import re
 from typing import Optional
+from django.db import transaction
+from django.db.models import Q
 from django.http import HttpRequest
+from django.utils import timezone
+from rest_framework.authtoken.models import Token
 from .models import LogAuditoria, Usuario
 
 logger = logging.getLogger(__name__)
@@ -77,3 +82,76 @@ def registrar_auditoria(
     except Exception as e:
         logger.exception("[AUDITORIA ERROR] Fallo al asentar log de auditoría: %s", str(e))
         return None
+
+
+def anonimizar_usuario(
+    usuario: Usuario,
+    request: Optional[HttpRequest] = None,
+    evento: str = "BAJA_CUENTA",
+    descripcion: Optional[str] = None,
+) -> str:
+    """
+    Anonimiza definitivamente los datos personales de un usuario siguiendo Opción A (ADR-0011):
+    - Reemplaza PII en Usuario (email -> eliminado_<id>@anonimo.local, dni=None, fecha_nacimiento=None).
+    - Inutiliza contraseña y revoca tokens DRF (JWT queda rechazado por is_active=False).
+    - En LogAuditoria propio: anonimiza usuario_email, nulifica ip_origen y sanitiza descripcion.
+    - En LogAuditoria de terceros: sanitiza únicamente menciones de email_original en descripcion.
+    - Asienta el evento de cierre con email_anonimo y sin ip_origen.
+    """
+    with transaction.atomic():
+        email_original = usuario.email
+        email_anonimo = f"eliminado_{usuario.pk}@anonimo.local"
+
+        usuario.nombre = "Usuario eliminado"
+        usuario.email = email_anonimo
+        usuario.dni = None
+        usuario.fecha_nacimiento = None
+        usuario.rol = None
+        usuario.is_active = False
+        usuario.is_staff = False
+        usuario.anonimizado = True
+        usuario.fecha_baja = timezone.now()
+        usuario.set_unusable_password()
+        usuario.save()
+
+        Token.objects.filter(user=usuario).delete()
+
+        patron_email = re.compile(re.escape(email_original), flags=re.IGNORECASE)
+
+        logs_propios = list(
+            LogAuditoria.objects.filter(
+                Q(usuario=usuario) | Q(usuario_email__iexact=email_original)
+            )
+        )
+        pks_propios = [log.pk for log in logs_propios]
+        for log in logs_propios:
+            log.usuario_email = email_anonimo
+            log.ip_origen = None
+            if log.descripcion:
+                log.descripcion = patron_email.sub(email_anonimo, log.descripcion)
+            log.save(update_fields=["usuario_email", "ip_origen", "descripcion"])
+
+        logs_terceros = LogAuditoria.objects.filter(
+            descripcion__icontains=email_original
+        ).exclude(pk__in=pks_propios)
+        for log in logs_terceros:
+            if log.descripcion:
+                log.descripcion = patron_email.sub(email_anonimo, log.descripcion)
+                log.save(update_fields=["descripcion"])
+
+        desc_cierre = (
+            descripcion
+            or f"Baja voluntaria y anonimización definitiva de cuenta ({email_anonimo})."
+        )
+        desc_cierre = patron_email.sub(email_anonimo, desc_cierre)
+
+        registrar_auditoria(
+            evento=evento,
+            usuario=usuario,
+            email=email_anonimo,
+            descripcion=desc_cierre,
+            request=None,
+            ip=None,
+        )
+
+        return email_anonimo

@@ -1,7 +1,54 @@
 import re
 import string
+from datetime import date
+from django.utils import timezone
 from rest_framework import serializers
 from .models import Role, Usuario, LogAuditoria
+
+
+EDAD_MINIMA = 18
+EDAD_MAXIMA = 120
+DOMINIO_RESERVADO = "@anonimo.local"
+
+
+def validar_email_no_reservado(email: str) -> str:
+    """Impide usar el dominio interno reservado para cuentas anonimizadas."""
+    if email and email.strip().lower().endswith(DOMINIO_RESERVADO):
+        raise serializers.ValidationError(
+            "El dominio de correo electrónico está reservado por el sistema."
+        )
+    return email
+
+
+def validar_fecha_nacimiento(fecha: date) -> date:
+    """
+    Valida coherencia temporal y rango etario permitido para fecha_nacimiento:
+    - No puede ser futura respecto a timezone.localdate() (America/Argentina/Buenos_Aires).
+    - Edad mínima: 18 años cumplidos.
+    - Edad máxima: 120 años (EDAD_MAXIMA).
+    """
+    if fecha is None:
+        return fecha
+
+    hoy = timezone.localdate()
+    if fecha > hoy:
+        raise serializers.ValidationError(
+            "La fecha de nacimiento no puede ser futura."
+        )
+
+    edad = hoy.year - fecha.year - (
+        (hoy.month, hoy.day) < (fecha.month, fecha.day)
+    )
+    if edad < EDAD_MINIMA:
+        raise serializers.ValidationError(
+            "Debe ser mayor de 18 años para registrarse."
+        )
+    if edad > EDAD_MAXIMA:
+        raise serializers.ValidationError(
+            f"La fecha de nacimiento excede la edad máxima permitida ({EDAD_MAXIMA} años)."
+        )
+
+    return fecha
 
 
 def validar_password_robusta(password: str) -> None:
@@ -53,6 +100,7 @@ class UsuarioSerializer(serializers.ModelSerializer):
         required=False,
         allow_null=True,
     )
+    estado = serializers.CharField(read_only=True)
 
     class Meta:
         model = Usuario  # Sin coma
@@ -67,6 +115,9 @@ class UsuarioSerializer(serializers.ModelSerializer):
             "rol_id",
             "is_active",
             "is_superuser",
+            "anonimizado",
+            "fecha_baja",
+            "estado",
             "password",
         ]
 
@@ -76,7 +127,35 @@ class UsuarioSerializer(serializers.ModelSerializer):
                 "required": False,
             },  # Hacemos que el password no sea obligatorio para poder editar usuarios sin cambiar su contraseña
             "is_superuser": {"read_only": True},  # Solo el ORM puede modificar este campo
+            "anonimizado": {"read_only": True},
+            "fecha_baja": {"read_only": True},
+            "dni": {"required": True, "allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"required": True, "allow_null": False},
         }
+
+    def validate_email(self, value):
+        return validar_email_no_reservado(value)
+
+    def validate_fecha_nacimiento(self, value):
+        return validar_fecha_nacimiento(value)
+
+    def validate(self, attrs):
+        is_active_final = attrs.get(
+            "is_active", self.instance.is_active if self.instance else True
+        )
+        rol_final = attrs.get(
+            "rol", self.instance.rol if self.instance else None
+        )
+        es_superusuario = bool(self.instance and self.instance.is_superuser)
+
+        if is_active_final and rol_final is None and not es_superusuario:
+            raise serializers.ValidationError(
+                {
+                    "rol_id": "Debe asignarse un rol válido al activar o aprobar el usuario."
+                }
+            )
+
+        return attrs
 
     def create(self, validated_data):
         rol_asignado = validated_data.get("rol", None)
@@ -99,6 +178,7 @@ class UsuarioSerializer(serializers.ModelSerializer):
             fecha_nacimiento=validated_data["fecha_nacimiento"],
             password=password,
             rol=rol_asignado,
+            is_active=validated_data.get("is_active", True),
         )
         return user
 
@@ -151,6 +231,13 @@ class PerfilUsuarioSerializer(serializers.ModelSerializer):
             "is_active",    # Solo un admin puede activar/desactivar cuentas
             "is_superuser",
         ]
+        extra_kwargs = {
+            "dni": {"allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"allow_null": False},
+        }
+
+    def validate_fecha_nacimiento(self, value):
+        return validar_fecha_nacimiento(value)
 
 
 class CambiarPasswordSerializer(serializers.Serializer):
@@ -173,7 +260,7 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
     Valida política de contraseñas OWASP, formato de DNI (7-8 dígitos) y unicidad.
     """
     password = serializers.CharField(write_only=True, required=True)
-    fdn = serializers.DateField(write_only=True, required=False)
+    fdn = serializers.DateField(write_only=True, required=False, allow_null=False)
 
     class Meta:
         model = Usuario
@@ -186,8 +273,12 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
             "password",
         ]
         extra_kwargs = {
-            "fecha_nacimiento": {"required": False},
+            "dni": {"required": True, "allow_null": False, "allow_blank": False},
+            "fecha_nacimiento": {"required": False, "allow_null": False},
         }
+
+    def validate_email(self, value):
+        return validar_email_no_reservado(value)
 
     def validate_password(self, value):
         validar_password_robusta(value)
@@ -203,6 +294,11 @@ class RegistroUsuarioSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"fecha_nacimiento": "La fecha de nacimiento es obligatoria."}
             )
+
+        try:
+            validar_fecha_nacimiento(attrs["fecha_nacimiento"])
+        except serializers.ValidationError as exc:
+            raise serializers.ValidationError({"fecha_nacimiento": exc.detail})
 
         return attrs
 

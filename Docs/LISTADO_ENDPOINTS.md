@@ -22,9 +22,9 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 
 | Método | Endpoint | Acceso | ¿Para qué sirve? |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/usuarios/login/` | Público | **Iniciar sesión.** Envía email y contraseña. Retorna los tokens JWT (`access` y `refresh`), datos del usuario y sus roles (`es_admin`, `es_empleado`). Si la cuenta no fue aprobada aún, avisa con un código 403. |
+| `POST` | `/api/usuarios/login/` | Público | **Iniciar sesión.** Envía email y contraseña. Retorna los tokens JWT (`access` y `refresh`), datos del usuario y sus roles (`es_admin`, `es_empleado`). Si la cuenta está inactiva responde `403` con `"motivo": "pendiente_aprobacion"` o `"cuenta_desactivada"`; si fue anonimizada responde `401`. |
 | `POST` | `/api/usuarios/token/refresh/` | Público | **Renovar sesión.** Envía el token `refresh` y devuelve un nuevo `access_token` cuando el anterior vence, sin pedirle al usuario que vuelva a escribir su contraseña. |
-| `POST` | `/api/usuarios/registro/` | Público | **Registrar nuevo usuario.** Envía nombre, email, DNI, fecha de nacimiento y contraseña. La cuenta se crea inactiva a la espera de que un Administrador la apruebe. |
+| `POST` | `/api/usuarios/registro/` | Público | **Registrar nuevo usuario.** Envía nombre, email, DNI, fecha de nacimiento (`fdn` o `fecha_nacimiento`, no futura y entre 18 y 120 años) y contraseña. La cuenta se crea inactiva a la espera de que un Administrador la apruebe. |
 | `POST` | `/api/usuarios/contacto/` | Público | **Formulario de contacto y soporte.** Envía asunto, mensaje y email. Guarda la consulta en los logs del servidor para asistencia técnica. |
 
 ---
@@ -34,8 +34,8 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | Método | Endpoint | Acceso | ¿Para qué sirve? |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/usuarios/me/` | Autenticado | **Ver mi perfil.** Devuelve los datos del usuario conectado (nombre, email, DNI, rol asignado, estado). Ideal para cargar la info al abrir la app o refrescar pantalla. |
-| `PATCH` | `/api/usuarios/me/` | Autenticado | **Editar mis datos.** Permite al usuario actualizar su propio nombre, DNI o fecha de nacimiento. No permite cambiarse el rol ni el email por seguridad. |
-| `DELETE` | `/api/usuarios/me/` | Autenticado | **Darse de baja.** Desactiva la cuenta propia (`is_active = False`) y asienta automáticamente el registro de baja en la tabla de auditoría con fecha y correo del usuario (TK51/TK59). No elimina el registro de la base de datos (un admin puede reactivarla si fue un error). |
+| `PATCH` | `/api/usuarios/me/` | Autenticado | **Editar mis datos.** Permite al usuario actualizar su propio nombre, DNI o fecha de nacimiento (no futura, rango 18–120 años). No permite cambiarse el rol ni el email por seguridad. |
+| `DELETE` | `/api/usuarios/me/` | Autenticado | **Darse de baja definitiva.** Anonimiza datos personales (Opción A / `ADR-0011`: `eliminado_<id>@anonimo.local`, limpia DNI y fecha de nacimiento, inutiliza clave, revoca tokens y limpia PII/`ip_origen` en auditoría) registrando `BAJA_CUENTA`. Preserva FKs de movimientos y libera email/DNI. |
 | `POST` | `/api/usuarios/me/change-password/` | Autenticado | **Cambiar mi contraseña.** Envía la contraseña actual y la nueva (mínimo 9 caracteres con letras, números y símbolos). |
 
 ---
@@ -55,12 +55,12 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | Método | Endpoint | Acceso | ¿Para qué sirve? |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/usuarios/roles/` | Autenticado | **Listar roles del sistema.** Devuelve los roles existentes (`ADMINISTRADOR`, `EMPLEADO`). Muy útil para llenar desplegables/combos en formularios. |
-| `GET` | `/api/usuarios/` | Admin | **Listar todos los usuarios.** Devuelve el listado completo de usuarios registrados con su estado y rol. |
-| `POST` | `/api/usuarios/` | Admin | **Crear un usuario nuevo directamente.** Permite al administrador crear un usuario ya activo y con rol asignado. |
-| `GET` | `/api/usuarios/<id>/` | Admin | **Ver detalle de un usuario.** Información completa de un usuario específico según su ID. |
-| `PUT` / `PATCH` | `/api/usuarios/<id>/` | Admin | **Editar usuario / Aprobar cuenta.** Permite cambiar datos de un usuario o **aprobarlo** enviando `{"is_active": true, "rol_id": 2}`. |
-| `DELETE` | `/api/usuarios/<id>/` | Admin | **Desactivar usuario.** Baja lógica de una cuenta (`is_active = False`). |
-| `POST` | `/api/usuarios/<id>/reset-password/` | Admin | **Restablecer contraseña de un usuario.** Permite a un administrador asignarle una nueva clave a un empleado que la haya olvidado. |
+| `GET` | `/api/usuarios/` | Admin | **Listar usuarios del padrón.** Excluye cuentas anonimizadas e incluye `anonimizado`, `fecha_baja` y `estado`. Admite filtros `?estado=` (singular/plural: `activo`, `pendiente`, `inactivo`, `todos`), `?is_active=true|false` y `?search=<texto>`. |
+| `POST` | `/api/usuarios/` | Admin | **Crear un usuario nuevo directamente.** Permite al administrador crear un usuario ya activo y con rol asignado. Requiere `rol_id` válido si se crea activo (retorna `400` sin rol, salvo que se indique `is_active: false`) y `fecha_nacimiento` válida (no futura, 18–120 años). Rechaza `dni` nulo/vacío y `@anonimo.local`. |
+| `GET` | `/api/usuarios/<id>/` | Admin | **Ver detalle de un usuario.** Información completa de un usuario específico según su ID (`404` si está anonimizado). |
+| `PUT` / `PATCH` | `/api/usuarios/<id>/` | Admin | **Editar usuario / Aprobar cuenta.** Permite cambiar datos de un usuario (validando `fecha_nacimiento` entre 18 y 120 años) o **aprobarlo** enviando `{"is_active": true, "rol_id": 2}`. Activar sin rol o enviar `rol_id: null` sobre una cuenta activa retorna `400 Bad Request` (`rol_id` en `detalle`). Al desactivar (`is_active: false`) setea `fecha_baja` y audita `BAJA_USUARIO` (bloquea `is_superuser` y auto-desactivación). |
+| `DELETE` | `/api/usuarios/<id>/` | Admin | **Rechazar, desactivar o eliminar definitivamente.** Sobre `pendiente` anonimiza (`BAJA_USUARIO`); sobre aprobado desactiva reversiblemente (`fecha_baja`); con `?definitivo=true` sobre cuenta inactiva anonimiza definitivamente respetando `ADR-0008`. |
+| `POST` | `/api/usuarios/<id>/reset-password/` | Admin | **Restablecer contraseña de un usuario.** Permite a un administrador asignarle una nueva clave a un empleado que la haya olvidado. Rechaza con `400` si el usuario está en estado `pendiente`. |
 
 ---
 
@@ -74,7 +74,7 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | `POST` | `/api/inventario/productos/` | Admin | **Crear producto.** Da de alta un nuevo producto con su nombre, código, precio de venta, categoría y stock mínimo global. |
 | `GET` | `/api/inventario/productos/<id>/` | Autenticado | **Detalle de un producto.** Información individual completa de un producto. |
 | `PUT` / `PATCH` | `/api/inventario/productos/<id>/` | Admin | **Editar producto.** Modifica precio, descripción, nombre o categoría de un producto. |
-| `DELETE` | `/api/inventario/productos/<id>/` | Admin | **Eliminar producto.** Borra el producto del catálogo. Si tiene stock activo o historial de movimientos, no permite borrarlo y devuelve un mensaje explicativo (error 400). |
+| `DELETE` | `/api/inventario/productos/<id>/` | Admin | **Eliminar producto.** Borra físicamente el producto si no tiene stock > 0 ni movimientos históricos (limpiando filas residuales en `0` y enlaces de proveedor, y liberando el SKU). Si tiene stock activo o historial en `Movimiento`, devuelve `400` con mensaje diferenciado; `404` si no existe. |
 | `GET` | `/api/inventario/productos/<id>/stock/` | Autenticado | **Ver stock del producto en todas las sedes.** Muestra cuánto stock físico hay de ese producto en cada sucursal. |
 
 ---
@@ -101,7 +101,7 @@ Documento de referencia para el equipo de desarrollo (Frontend, Mobile y Backend
 | `GET` | `/api/inventario/sucursales/<id>/` | Autenticado | **Detalle de sucursal.** Datos de una sede puntual. |
 | `PUT` / `PATCH` | `/api/inventario/sucursales/<id>/` | Admin | **Editar sucursal.** Modifica nombre, dirección o estado de la sucursal. |
 | `DELETE` | `/api/inventario/sucursales/<id>/` | Admin | **Eliminar sucursal.** Borra la sede (valida que no sea Casa Central, que no tenga stock activo ni historial de movimientos). |
-| `GET` | `/api/inventario/sucursales/<id>/inventario/` | Autenticado | **Inventario completo de la sucursal.** Lista los productos en esa sucursal, la cantidad actual y el stock mínimo (para alertas de bajo stock). Permite filtrar con `?solo_con_stock=true` y `?search=`. |
+| `GET` | `/api/inventario/sucursales/<id>/inventario/` | Autenticado | **Inventario de la sucursal.** Lista los productos con registro de stock en esa sucursal (activos o agotados en `0` tras haber tenido movimiento), su cantidad actual y stock mínimo (`ADR-0012`). Permite filtrar con `?solo_con_stock=true` y `?search=`. |
 
 ---
 
